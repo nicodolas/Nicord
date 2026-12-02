@@ -974,6 +974,7 @@ impl NicordApp {
                     destination.as_ref(),
                     &username,
                     &server_name,
+                    true,
                 )) {
                     Ok(id) => sent_ids.push(id),
                     Err(e) => failures.push(format!(
@@ -1373,8 +1374,14 @@ impl NicordApp {
                 (u, s)
             });
             let sender = MessageSender::User(client);
-            let result =
-                rt.block_on(engine.send_once(&scenario, &sender, None, &username, &server_name));
+            let result = rt.block_on(engine.send_once(
+                &scenario,
+                &sender,
+                None,
+                &username,
+                &server_name,
+                true,
+            ));
             if let Ok(mut s) = status.lock() {
                 *s = match result {
                     Ok(id) => format!("Lệnh {name} đã gửi! ({id})"),
@@ -6309,7 +6316,7 @@ impl NicordApp {
                 }
             };
             let result =
-                rt.block_on(engine.send_once(&scenario, &sender, Some(&dest), &username, ""));
+                rt.block_on(engine.send_once(&scenario, &sender, Some(&dest), &username, "", true));
             if result.is_ok() {
                 crate::notify::play(crate::notify::SoundEvent::SendSuccess);
             } else {
