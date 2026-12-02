@@ -70,6 +70,31 @@ jobs:
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           "$hash  $zip" | Out-File -Encoding ascii SHA256SUMS.txt
           echo "ZIP_NAME=$zip" >> $env:GITHUB_ENV
+      - name: Sign checksums (Ed25519)
+        shell: pwsh
+        env:
+          NICORD_ED25519_SIGNING_KEY: ${{ secrets.NICORD_ED25519_SIGNING_KEY }}
+        run: |
+          # PR-04 (B4-D04): the in-app updater verifies SHA256SUMS.txt
+          # against SHA256SUMS.txt.sig with the public key embedded in
+          # src/updater.rs, so a compromised release publisher cannot
+          # replace both the zip and its checksums. The private key is
+          # a PKCS#8 PEM (Ed25519) stored as the repo secret
+          # NICORD_ED25519_SIGNING_KEY — it must be added before the
+          # first signed release is cut, or this step fails the job
+          # rather than publishing an unsigned release.
+          if (-not $env:NICORD_ED25519_SIGNING_KEY) { throw 'NICORD_ED25519_SIGNING_KEY secret is not set — add the Ed25519 private key (PKCS#8 PEM) as a repo secret before cutting a release' }
+          $keyFile = Join-Path $env:TEMP 'nicord-signing-key.pem'
+          try {
+            [IO.File]::WriteAllText($keyFile, $env:NICORD_ED25519_SIGNING_KEY)
+            $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
+            if (-not $openssl) { $openssl = 'C:\Program Files\Git\usr\bin\openssl.exe' }
+            & $openssl pkeyutl -sign -inkey $keyFile -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+            if ($LASTEXITCODE -ne 0) { throw 'openssl pkeyutl failed to sign SHA256SUMS.txt' }
+            if (-not (Test-Path SHA256SUMS.txt.sig)) { throw 'SHA256SUMS.txt.sig was not created' }
+          } finally {
+            if (Test-Path $keyFile) { Remove-Item $keyFile -Force }
+          }
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -82,7 +107,8 @@ jobs:
 
             Chế độ Webhook (chính thức, khuyên dùng) gửi tin qua webhook của Discord. Chế độ tài khoản gửi bằng chính tài khoản Discord của bạn, việc này có thể khiến tài khoản bị khóa, nên hãy dùng tài khoản phụ. Xem file README.txt trong gói zip để biết cách dùng.
 
-            SHA256SUMS.txt kèm theo chứa mã băm SHA-256 của file zip; ứng dụng tự kiểm tra mã băm khi cập nhật trong app.
+            SHA256SUMS.txt kèm theo chứa mã băm SHA-256 của file zip; ứng dụng tự kiểm tra mã băm khi cập nhật trong app. SHA256SUMS.txt.sig là chữ ký Ed25519 của file checksum, ứng dụng xác minh trước khi tin checksum.
           files: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt
+            SHA256SUMS.txt.sig
