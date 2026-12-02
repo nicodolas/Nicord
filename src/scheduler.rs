@@ -430,12 +430,59 @@ impl Engine {
     /// instead of ignoring them: a failed save means a restart
     /// re-fires the run (a duplicate send), so it must be
     /// visible — in the logs immediately, and in the Dashboard
-    /// health card until a save succeeds.
+    /// health card until a save succeeds. Retried (PR-01):
+    /// a transient SQLite lock must not be the reason a sent
+    /// run is re-fired — 3 attempts, 25 ms apart, before
+    /// giving up and recording the error.
     fn save_run_state(&self, scenario: &Scenario, what: &str) {
-        match self.store.save_scenario(scenario) {
-            Ok(()) => self.clear_persist_error(),
-            Err(e) => self.record_persist_error(what, &e),
+        for attempt in 0..3 {
+            match self.store.save_scenario(scenario) {
+                Ok(()) => {
+                    self.clear_persist_error();
+                    return;
+                }
+                Err(e) => {
+                    if attempt == 2 {
+                        self.record_persist_error(what, &e);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
         }
+    }
+
+    /// Atomically consume a claimed run (PR-01): intent `done` +
+    /// scenario persist + counter increments in one transaction.
+    /// On failure the persist error is recorded (health card) and
+    /// the intent stays `in_flight`, so a restart marks it
+    /// `uncertain` instead of silently re-sending.
+    fn finish_run(&self, scenario: &Scenario, intent_id: &str, counter_names: &[String]) {
+        match self.store.record_send(scenario, intent_id, counter_names) {
+            Ok(()) => self.clear_persist_error(),
+            Err(e) => self.record_persist_error("record send (intent + last-run + counters)", &e),
+        }
+    }
+
+    /// Counter names referenced anywhere in a scenario's sendable
+    /// content (PR-01): advanced once per consumed run by
+    /// `record_send`, not once per destination.
+    fn run_counter_names(scenario: &Scenario) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut push = |text: &str| {
+            for n in crate::scenario::counter_names(text) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        };
+        if let Some(msg) = scenario.node_message() {
+            push(&msg);
+        }
+        for msg in &scenario.messages {
+            push(msg);
+        }
+        names
     }
 
     /// Write a send-log row, logging failures instead of
@@ -817,6 +864,7 @@ impl Engine {
         destination: Option<&Destination>,
         username: &str,
         server_name: &str,
+        advance_counters: bool,
     ) -> Result<String, String> {
         if self.emergency_stop.load(Ordering::SeqCst) {
             return Err("dừng khẩn cấp đang bật".into());
@@ -978,6 +1026,11 @@ impl Engine {
         // defaults replace the scenario list outright. Never an
         // empty send, never invented content.
         let use_dest_first = scenario.use_destination_messages && destination.is_some();
+        // Rotation index picked for this send (PR-01 / B1-D12):
+        // only recorded AFTER the send succeeds, below. A failed
+        // or deferred send must not advance the rotation, or that
+        // message is skipped forever.
+        let mut picked_idx: Option<usize> = None;
         let raw = if let Some(node_msg) = scenario.node_message() {
             node_msg
         } else if !use_dest_first && !scenario.messages.is_empty() {
@@ -985,10 +1038,7 @@ impl Engine {
             let (idx, msg) = scenario
                 .pick_message_with_index(last_idx, &mut rng)
                 .ok_or_else(|| "kịch bản không có tin nhắn".to_string())?;
-            self.last_msg_index
-                .lock()
-                .await
-                .insert(scenario.id.clone(), idx);
+            picked_idx = Some(idx);
             msg
         } else if let Some(dest) = destination {
             // Rotate through the destination defaults without
@@ -1000,10 +1050,7 @@ impl Engine {
             let last_idx = self.last_msg_index.lock().await.get(&scenario.id).copied();
             match dest.pick_default_message(last_idx, &mut rng) {
                 Some((idx, msg)) => {
-                    self.last_msg_index
-                        .lock()
-                        .await
-                        .insert(scenario.id.clone(), idx);
+                    picked_idx = Some(idx);
                     msg
                 }
                 None if scenario.poll.is_some() => String::new(),
@@ -1183,10 +1230,24 @@ impl Engine {
         // Counters increment ONLY on a successful send: a failed
         // or deferred run must not advance the series. A failed
         // increment is logged, never fatal — the message went out.
+        // PR-01: the scheduled run loop passes `advance_counters =
+        // false` and advances counters inside the `record_send`
+        // transaction instead, so a crash cannot increment without
+        // persisting `last_run_at` (B1-D12). Manual/test sends keep
+        // the old behaviour (`true`). The rotation index is also
+        // only recorded on success (same defect).
         if result.is_ok() {
-            for name in &counter_list {
-                if let Err(e) = self.store.increment_counter(name) {
-                    tracing::warn!("could not increment counter '{name}': {e}");
+            if let Some(idx) = picked_idx {
+                self.last_msg_index
+                    .lock()
+                    .await
+                    .insert(scenario.id.clone(), idx);
+            }
+            if advance_counters {
+                for name in &counter_list {
+                    if let Err(e) = self.store.increment_counter(name) {
+                        tracing::warn!("could not increment counter '{name}': {e}");
+                    }
                 }
             }
         }
@@ -1941,6 +2002,18 @@ impl Engine {
             engine: self.clone(),
         };
         self.running.store(true, Ordering::SeqCst);
+        // PR-01 (B1-D01): a previous process may have died
+        // mid-send, leaving `in_flight` intents behind. Mark
+        // them `uncertain` now — the engine never re-sends an
+        // uncertain run automatically (see the claim check
+        // below), because the message may already be out.
+        match self.store.mark_stale_send_intents_uncertain() {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(
+                "{n} send intent(s) left in-flight by a previous run — marked uncertain, will not be re-sent automatically"
+            ),
+            Err(e) => tracing::error!("could not mark stale send intents uncertain: {e}"),
+        }
         // Authoritative last-run state: scenario id -> (normalized
         // schedule, last scheduled time that fired). Persisted to
         // SQLite on every fire, so a restart resumes exactly where it
@@ -2002,6 +2075,78 @@ impl Engine {
                     continue;
                 }
                 let any_webhook = targets.iter().any(|(_, d)| d.is_some());
+                // PR-01 (B1-D01): claim the intent for this due
+                // run BEFORE sending anything. The intent id is
+                // (scenario, due): a restart re-computes the same
+                // due and hits the same intent.
+                let due_utc = due.with_timezone(&Utc);
+                let intent_id = format!("{}@{}", scenario.id, due_utc.to_rfc3339());
+                let intent_nonce = uuid::Uuid::new_v4().to_string();
+                match self.store.claim_send_intent(
+                    &intent_id,
+                    &scenario.id,
+                    &due_utc.to_rfc3339(),
+                    &intent_nonce,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Already claimed for this due time.
+                        let status = self
+                            .store
+                            .send_intent_status(&intent_id)
+                            .unwrap_or_else(|| "unknown".to_string());
+                        if status == "done" {
+                            // Already consumed (e.g. crash between
+                            // record_send and the in-memory update):
+                            // advance past it without sending again.
+                            tracing::info!(
+                                "scenario {} run at {due_utc} already recorded done — skipping re-send",
+                                scenario.name
+                            );
+                            entry.1 = Some(due_utc);
+                            scenario.last_run_at = Some(due_utc);
+                            self.save_run_state(
+                                &scenario,
+                                "save scenario last-run after done intent",
+                            );
+                        } else {
+                            // `uncertain` (previous process died
+                            // mid-send) or stale `in_flight`: the
+                            // message may already have been
+                            // accepted, so do NOT send it again.
+                            // Consume the run so it is not retried
+                            // every tick, and leave a visible log
+                            // row so the user can check Discord.
+                            tracing::warn!(
+                                "scenario {} run at {due_utc} is {status} from a previous run — NOT re-sending (possible duplicate); run consumed",
+                                scenario.name
+                            );
+                            entry.1 = Some(due_utc);
+                            scenario.last_run_at = Some(due_utc);
+                            self.save_run_state(
+                                &scenario,
+                                "save scenario last-run after uncertain run",
+                            );
+                            self.write_log(&SendLogEntry {
+                                scenario_id: scenario.id.clone(),
+                                scenario_name: scenario.name.clone(),
+                                channel_id: scenario.channel_id.clone(),
+                                status: "uncertain".into(),
+                                detail: "lần chạy trước có thể đã gửi nhưng chưa lưu được — không gửi lại tự động, kiểm tra Discord".into(),
+                                message_id: String::new(),
+                                destination_id: String::new(),
+                            });
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        // Fail-stop: never send without an intent
+                        // record, or a crash here recreates the
+                        // duplicate-send window this PR closes.
+                        self.record_persist_error("claim send intent", &e);
+                        continue;
+                    }
+                }
                 let mut results: Vec<TargetResult> = Vec::new();
                 for (ti, (sender, destination)) in targets.iter().enumerate() {
                     // Only the first distinct channel may send (user mode).
@@ -2056,6 +2201,10 @@ impl Engine {
                             destination.as_ref(),
                             &username,
                             &server_name,
+                            // PR-01: counters advance inside the
+                            // `record_send` transaction (finish_run),
+                            // not per-target inside send_once.
+                            false,
                         )
                         .await;
                     results.push(TargetResult {
@@ -2072,7 +2221,11 @@ impl Engine {
                 if results.is_empty() {
                     // Nothing was attempted (every target filtered
                     // out, or Emergency Stop during the stagger):
-                    // do not consume the run.
+                    // do not consume the run. PR-01: release the
+                    // intent so a later tick can claim it fresh.
+                    if let Err(err) = self.store.release_send_intent(&intent_id) {
+                        tracing::warn!("could not release send intent {intent_id}: {err}");
+                    }
                     continue;
                 }
                 match aggregate_broadcast(&results) {
@@ -2105,7 +2258,11 @@ impl Engine {
                                 }
                             }
                         }
-                        self.save_run_state(&scenario, "save scenario last-run after send");
+                        // PR-01: consume the run atomically —
+                        // intent `done` + scenario persist +
+                        // counter increments in one transaction, so
+                        // a crash here cannot re-fire the send.
+                        self.finish_run(&scenario, &intent_id, &Self::run_counter_names(&scenario));
                         // Partial failure: other targets succeeded, so
                         // the run is consumed and the engine error
                         // streak resets — but each failed target still
@@ -2123,8 +2280,12 @@ impl Engine {
                         // Short wait (interval / 429 cooldown / global
                         // pause): do NOT consume the run, count an
                         // error, or log a failure. The run retries on
-                        // a later tick, slightly late.
+                        // a later tick, slightly late. PR-01: release
+                        // the intent so the retry can claim it fresh.
                         tracing::info!("scenario {} deferred: {e}", scenario.name);
+                        if let Err(err) = self.store.release_send_intent(&intent_id) {
+                            tracing::warn!("could not release send intent {intent_id}: {err}");
+                        }
                     }
                     BroadcastOutcome::Skipped(e) => {
                         // Intentional skip (sleep window / cap / time
@@ -2137,7 +2298,10 @@ impl Engine {
                         if matches!(schedule, Schedule::Once { .. }) {
                             scenario.enabled = false;
                         }
-                        self.save_run_state(&scenario, "save scenario last-run after skip");
+                        // PR-01: no message was sent, so the run is
+                        // consumed without counters — still via the
+                        // intent transaction, so the intent is done.
+                        self.finish_run(&scenario, &intent_id, &[]);
                     }
                     BroadcastOutcome::Invalid(e) => {
                         // A broken scenario is not a broken
@@ -2156,7 +2320,8 @@ impl Engine {
                         if matches!(schedule, Schedule::Once { .. }) {
                             scenario.enabled = false;
                         }
-                        self.save_run_state(&scenario, "save scenario last-run after invalid run");
+                        // PR-01: same as Skipped — consumed, no send.
+                        self.finish_run(&scenario, &intent_id, &[]);
                     }
                     BroadcastOutcome::Failed(e) => {
                         // Defense in depth: error strings must never
@@ -2165,6 +2330,12 @@ impl Engine {
                         // sinks below share the cleaned text.
                         let safe_err = crate::store::scrub_secrets(&e);
                         tracing::warn!("scenario {} failed: {safe_err}", scenario.name);
+                        // PR-01: the run was not consumed, so
+                        // release the intent — a later tick retries
+                        // the same due time with a fresh claim.
+                        if let Err(err) = self.store.release_send_intent(&intent_id) {
+                            tracing::warn!("could not release send intent {intent_id}: {err}");
+                        }
                         // One failure row per failed target (in the
                         // single-target case exactly the old single
                         // row), so Logs filters see every
