@@ -27,6 +27,8 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # Crypto: AES-256-GCM token encryption
 aes-gcm = "0.10"
+# Release signature verification (Ed25519 over SHA256SUMS.txt)
+ed25519-dalek = "2"
 base64 = "0.22"
 sha2 = "0.10"
 rand = "0.9"
