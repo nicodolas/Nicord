@@ -1292,6 +1292,11 @@ impl Engine {
         for s in &skipped {
             tracing::warn!("scenario '{}': attachment skipped: {s}", scenario.name);
         }
+        // PR-02 (B1-D03): one nonce per logical send, generated
+        // BEFORE the retry loop and kept identical across every
+        // attempt, so Discord can dedupe a retry whose first
+        // attempt was already accepted but whose response was lost.
+        let nonce = make_nonce();
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1303,6 +1308,7 @@ impl Engine {
                         embeds,
                         &opts,
                         scenario.poll.as_ref(),
+                        &nonce,
                     )
                     .await
             } else {
@@ -1314,6 +1320,7 @@ impl Engine {
                         &opts,
                         scenario.poll.as_ref(),
                         &files,
+                        &nonce,
                     )
                     .await
             };
@@ -1352,9 +1359,26 @@ impl Engine {
                     };
                     self.write_log(&entry);
                     crate::notify::play(crate::notify::SoundEvent::SendSuccess);
-                    self.maybe_auto_delete(scenario, sender, &sent.id, antiban)
-                        .await?;
-                    self.maybe_auto_break(antiban, rng).await?;
+                    // PR-02 (B1-D02): the message is already
+                    // accepted by Discord — a post-send failure
+                    // (Emergency Stop interrupting auto-delete /
+                    // auto-break) must NEVER turn this success
+                    // into an error, or the run is not consumed
+                    // and the next tick sends it again.
+                    if let Err(e) = self
+                        .maybe_auto_delete(scenario, sender, &sent.id, antiban)
+                        .await
+                    {
+                        tracing::warn!(
+                            "auto-delete after successful send failed (message {id} stays up): {e}",
+                            id = sent.id
+                        );
+                    }
+                    if let Err(e) = self.maybe_auto_break(antiban, rng).await {
+                        tracing::warn!(
+                            "auto-break after successful send was interrupted (message already sent): {e}"
+                        );
+                    }
                     return Ok(sent.id);
                 }
                 Err(DiscordError::RateLimited {
@@ -1496,7 +1520,14 @@ impl Engine {
                     };
                     self.write_log(&entry);
                     crate::notify::play(crate::notify::SoundEvent::SendSuccess);
-                    self.maybe_auto_break(antiban, rng).await?;
+                    // PR-02 (B1-D02): the edit already landed —
+                    // an interrupted auto-break must not turn it
+                    // into a failure.
+                    if let Err(e) = self.maybe_auto_break(antiban, rng).await {
+                        tracing::warn!(
+                            "auto-break after successful edit was interrupted (edit already applied): {e}"
+                        );
+                    }
                     return Ok(Some(id));
                 }
                 Err(DiscordError::RateLimited {
@@ -1908,7 +1939,14 @@ impl Engine {
                         message_id: String::new(),
                         destination_id: String::new(),
                     });
-                    self.maybe_auto_break(antiban, &mut rng).await?;
+                    // PR-02 (B1-D02): the slash command already
+                    // landed — an interrupted auto-break must not
+                    // turn it into a failure.
+                    if let Err(e) = self.maybe_auto_break(antiban, &mut rng).await {
+                        tracing::warn!(
+                            "auto-break after successful slash command was interrupted (command already sent): {e}"
+                        );
+                    }
                     return Ok(format!("lệnh slash /{}", cfg.name.trim()));
                 }
                 Err(DiscordError::RateLimited {
