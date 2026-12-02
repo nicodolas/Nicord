@@ -394,7 +394,18 @@ impl Store {
                 name TEXT NOT NULL,
                 content TEXT NOT NULL,
                 updated_at TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS send_intents (
+                id TEXT PRIMARY KEY,
+                scenario_id TEXT NOT NULL,
+                due TEXT NOT NULL,
+                status TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_send_intents_scenario_due
+                ON send_intents (scenario_id, due);",
         )
         .map_err(|e| format!("không tạo được bảng: {e}"))?;
         // Migration: databases created before Q13 lack the
@@ -467,7 +478,9 @@ impl Store {
              CREATE TABLE send_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, scenario_id TEXT, scenario_name TEXT, channel_id TEXT, status TEXT, detail TEXT, message_id TEXT, destination_id TEXT, created_at TEXT NOT NULL);
              CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE destinations (id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL);",
+             CREATE TABLE templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE send_intents (id TEXT PRIMARY KEY, scenario_id TEXT NOT NULL, due TEXT NOT NULL, status TEXT NOT NULL, nonce TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_send_intents_scenario_due ON send_intents (scenario_id, due);",
         )
         .map_err(|e| e.to_string())?;
         Self::ensure_send_log_indexes(&conn)?;
@@ -650,6 +663,143 @@ impl Store {
 
     pub fn load_scenarios(&self) -> Result<Vec<Scenario>, String> {
         Ok(self.load_scenarios_with_warnings()?.0)
+    }
+
+    /// Send intents (PR-01 / B1-D01): one row per scheduled run,
+    /// claimed BEFORE any message is sent for that run.
+    ///
+    /// The crash window this closes: Discord accepts the message
+    /// (HTTP 200) but the process dies before `last_run_at` is
+    /// persisted, so a restart re-fires the same due time and sends
+    /// a duplicate. With an intent, the restart sees the run was
+    /// already started and must not send it again.
+    ///
+    /// Statuses: `in_flight` (claimed, send in progress),
+    /// `done` (run consumed — sent, skipped, or invalid), and
+    /// `uncertain` (a previous process died mid-send; the message
+    /// may or may not have gone out, so the engine never re-sends
+    /// it automatically — see `mark_stale_send_intents_uncertain`).
+    pub fn claim_send_intent(
+        &self,
+        id: &str,
+        scenario_id: &str,
+        due: &str,
+        nonce: &str,
+    ) -> Result<bool, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let changed = self
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .execute(
+                "INSERT OR IGNORE INTO send_intents (id, scenario_id, due, status, nonce, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'in_flight', ?4, ?5, ?5)",
+                params![id, scenario_id, due, nonce, now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed == 1)
+    }
+
+    pub fn send_intent_status(&self, id: &str) -> Option<String> {
+        self.db
+            .lock()
+            .ok()?
+            .query_row(
+                "SELECT status FROM send_intents WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+    }
+
+    /// Release an `in_flight` intent so the same due run may be
+    /// claimed again on a later tick. Used when a run is deferred
+    /// or fails before any message was accepted: the run is
+    /// retried, not consumed, and a fresh claim is required.
+    pub fn release_send_intent(&self, id: &str) -> Result<(), String> {
+        self.db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .execute(
+                "DELETE FROM send_intents WHERE id = ?1 AND status = 'in_flight'",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Intents left `in_flight` by a previous process (crash/kill
+    /// mid-send) become `uncertain` at engine start. They are
+    /// never auto-refired: the message may already have been
+    /// accepted by Discord, and a duplicate is worse than a skip.
+    /// Returns how many intents were marked.
+    pub fn mark_stale_send_intents_uncertain(&self) -> Result<usize, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let changed = self
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .execute(
+                "UPDATE send_intents SET status = 'uncertain', updated_at = ?1
+                 WHERE status = 'in_flight'",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed)
+    }
+
+    /// Atomically consume a scheduled run (PR-01 / B1-D01, B2-D07,
+    /// B1-D12): mark the intent `done`, persist the scenario
+    /// (with its new `last_run_at`), and advance every template
+    /// counter used by the run — all in ONE transaction. Either
+    /// all three land, or none do, so a crash cannot leave a sent
+    /// message unrecorded or a counter advanced without its send.
+    /// Counters advance once per consumed run, not once per
+    /// destination: a broadcast to N destinations is one run.
+    pub fn record_send(
+        &self,
+        scenario: &Scenario,
+        intent_id: &str,
+        counter_names: &[String],
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(scenario).map_err(|e| e.to_string())?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut db = self.db.lock().map_err(|e| e.to_string())?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE send_intents SET status = 'done', updated_at = ?2
+             WHERE id = ?1 AND status IN ('in_flight', 'uncertain')",
+            params![intent_id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO scenarios (id, json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+            params![scenario.id, json, now],
+        )
+        .map_err(|e| e.to_string())?;
+        for name in counter_names {
+            let key = Self::counter_key(name);
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .ok();
+            let next = current
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1)
+                .saturating_add(1);
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, next.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Load scenarios plus one warning per row that could not be
@@ -1578,6 +1728,46 @@ mod tests {
         store.save_counters(&HashMap::new()).unwrap();
         assert!(store.load_counters().is_empty());
         assert_eq!(store.get_counter("a"), 1);
+    }
+
+    #[test]
+    fn send_intent_claim_is_exclusive_and_record_send_is_atomic() {
+        // PR-01 (B1-D01): the same (scenario, due) can only be
+        // claimed once; completing it is one transaction with the
+        // scenario persist and the counter increments.
+        let store = Store::open_memory().unwrap();
+        let due = "2026-12-02T00:00:00+00:00";
+        let id = "scen-1@2026-12-02T00:00:00+00:00";
+        assert!(store
+            .claim_send_intent(id, "scen-1", due, "nonce-1")
+            .unwrap());
+        // Second claim for the same run fails — no duplicate send.
+        assert!(!store
+            .claim_send_intent(id, "scen-1", due, "nonce-2")
+            .unwrap());
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("in_flight"));
+        // Release lets a failed/deferred run be retried.
+        store.release_send_intent(id).unwrap();
+        assert!(store.send_intent_status(id).is_none());
+        assert!(store
+            .claim_send_intent(id, "scen-1", due, "nonce-3")
+            .unwrap());
+        // A crash leaves the intent in_flight; at engine start it
+        // becomes uncertain and is never auto-refired.
+        assert_eq!(store.mark_stale_send_intents_uncertain().unwrap(), 1);
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("uncertain"));
+        // record_send completes the intent + scenario + counters.
+        let mut scenario = Scenario::new("test");
+        scenario.id = "scen-1".to_string();
+        let counters = vec!["day".to_string()];
+        store.record_send(&scenario, id, &counters).unwrap();
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("done"));
+        assert_eq!(store.get_counter("day"), 2);
+        assert_eq!(store.load_scenarios().unwrap().len(), 1);
+        // A done intent can never be claimed again.
+        assert!(!store
+            .claim_send_intent(id, "scen-1", due, "nonce-4")
+            .unwrap());
     }
 
     #[test]
