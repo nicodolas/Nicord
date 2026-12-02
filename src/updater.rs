@@ -56,25 +56,18 @@ pub const MAX_SIGNATURE_BYTES: u64 = 1024;
 
 /// Ed25519 public key (hex, 32 bytes) that signs release
 /// checksums. The matching private key is NOT in this repo: it
-/// lives in `~/workspace/nicord-fix/signing/` on the maintainer's
-/// machine and must be added as the GitHub secret
-/// `NICORD_ED25519_SIGNING_KEY` (PKCS#8 PEM) before the next
-/// release is cut — the release workflow signs with it. If this
-/// key ever needs rotating, bump `SIGNATURE_ENFORCED_FROM` and
-/// ship the new key in the same release.
+/// is kept off-repo by the maintainer and must be added as the
+/// GitHub secret `NICORD_ED25519_SIGNING_KEY` (PKCS#8 PEM) before
+/// the next release is cut — the release workflow signs with it.
+///
+/// Rotating this key needs a staged rollout, because binaries
+/// already shipped only trust the key embedded in them: first
+/// publish a transition release signed with the OLD key whose
+/// binary embeds the NEW key, and only sign with the new key
+/// after that release is out. Signing a release with the new
+/// key alone would make every existing binary refuse it.
 pub const RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
     "f2afa4fa16e2690e9270e2f86e9415301d0628a9b4d546024a5489c9a7626378";
-
-/// Releases at or above this version MUST carry a valid signature
-/// (PR-04 / B4-D04). Older releases predate signing, so a missing
-/// signature there only warns (SHA-256 still checked) — otherwise
-/// every existing release would stop updating the moment this
-/// ships, before any signed release exists.
-pub const SIGNATURE_ENFORCED_FROM: Version = Version {
-    major: 0,
-    minor: 2,
-    patch: 0,
-};
 
 /// Largest release download accepted. A real Nicord zip is a few
 /// MB; 100 MiB leaves ample headroom while bounding a runaway or
@@ -144,7 +137,8 @@ pub struct ReleaseInfo {
     pub checksums_url: Option<String>,
     /// Download URL of the release's SHA256SUMS.txt.sig asset
     /// (detached Ed25519 signature over the checksums file).
-    /// `None` for releases published before signing existed.
+    /// `None` fails the install closed: every release offered
+    /// as an update must carry a valid signature (PR-04 / B4-D04).
     pub signature_url: Option<String>,
 }
 
@@ -334,14 +328,20 @@ pub struct DownloadProgress {
 }
 
 /// Validate a release-asset download URL (PR-04 / B4-D03).
-/// Release assets only ever come from two hosts:
-/// `github.com/<owner>/<repo>/releases/download/...` (the
-/// `browser_download_url` GitHub publishes) and
-/// `objects.githubusercontent.com` (where GitHub redirects the
-/// download to). Anything else — including a compromised release
-/// JSON pointing the zip *and* its checksums at an attacker's
-/// server, where the SHA-256 would still "match" — is rejected
-/// before any byte is fetched.
+/// Release assets only ever come from three hosts:
+/// `github.com/nicodolas/Nicord/releases/download/...` (the
+/// `browser_download_url` GitHub publishes — pinned to this
+/// repo, so a compromised release JSON cannot point the
+/// download at another repository's release) and GitHub's
+/// release-asset CDNs `release-assets.githubusercontent.com`
+/// and `objects.githubusercontent.com` (where GitHub redirects
+/// the download to). Anything else — including a compromised
+/// release JSON pointing the zip *and* its checksums at an
+/// attacker's server, where the SHA-256 would still "match" —
+/// is rejected before any byte is fetched. The CDN hosts
+/// carry opaque signed paths that cannot be pinned to this
+/// repo; content from them is protected by the Ed25519
+/// signature check, which runs for every release.
 pub fn validate_asset_url(url: &str) -> Result<(), String> {
     let parsed =
         reqwest::Url::parse(url).map_err(|_| "URL tải bản mới không hợp lệ".to_string())?;
@@ -363,7 +363,7 @@ pub fn validate_asset_url(url: &str) -> Result<(), String> {
     match parsed.host_str() {
         Some("github.com") => {
             let path = parsed.path();
-            if !path.contains("/releases/download/") {
+            if !path.starts_with("/nicodolas/Nicord/releases/download/") {
                 return Err(
                     "URL tải bản mới không phải là đường dẫn releases/download của GitHub"
                         .to_string(),
@@ -371,7 +371,9 @@ pub fn validate_asset_url(url: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        Some("objects.githubusercontent.com") => Ok(()),
+        Some("objects.githubusercontent.com") | Some("release-assets.githubusercontent.com") => {
+            Ok(())
+        }
         _ => Err("URL tải bản mới không thuộc host phát hành cho phép".to_string()),
     }
 }
@@ -648,18 +650,19 @@ pub async fn download_and_verify_checksums(
                 .map_err(|e| format!("không đọc được chữ ký phát hành: {e}"))?;
             verify_checksums_signature(text.as_bytes(), &sig_bytes)?;
         }
+        // No version gate here on purpose (PR-04 review): the tag
+        // is publisher-chosen metadata from the same release JSON
+        // the signature is meant to protect, so gating on it would
+        // let a compromised publisher ship an unsigned release by
+        // tagging it below the threshold. Every release must carry
+        // a valid signature — no release has shipped without one
+        // (no releases were published before this updater), so
+        // nothing legitimate is blocked.
         None => {
-            if info.version >= SIGNATURE_ENFORCED_FROM {
-                return Err(format!(
-                    "bản phát hành {} không có chữ ký (SHA256SUMS.txt.sig); từ chối cài đặt",
-                    info.tag
-                ));
-            }
-            tracing::warn!(
-                "release {} has no signature asset — verifying SHA-256 only (releases before v{})",
-                info.tag,
-                SIGNATURE_ENFORCED_FROM
-            );
+            return Err(format!(
+                "bản phát hành {} không có chữ ký (SHA256SUMS.txt.sig); từ chối cài đặt",
+                info.tag
+            ));
         }
     }
     verify_download(zip_path, &text, &info.asset.name)
@@ -1353,12 +1356,25 @@ mod tests {
             "https://objects.githubusercontent.com/github-production-release-asset/abc123"
         )
         .is_ok());
+        // PR-04 review: GitHub redirects release downloads to its
+        // release-assets CDN, so that host must be accepted too —
+        // without it every real download fails at the first redirect.
+        assert!(validate_asset_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/abc123"
+        )
+        .is_ok());
         for bad in [
             "https://evil.example.com/Nicord-v0.2.0-windows-x64.zip",
             "https://api.github.com/repos/nicodolas/Nicord/releases/download/v0.2.0/x.zip",
             "https://github.com/nicodolas/Nicord/archive/refs/tags/v0.2.0.zip",
             "http://github.com/nicodolas/Nicord/releases/download/v0.2.0/x.zip",
             "https://github.com.evil.example.com/releases/download/x.zip",
+            // PR-04 review: the path is pinned to THIS repo — a
+            // compromised release JSON must not point the download
+            // at another repository's release.
+            "https://github.com/attacker/evil/releases/download/v9.9.9/x.zip",
+            "https://github.com/nicodolas/OtherRepo/releases/download/v1.0.0/x.zip",
+            "https://github.com/nicodolas/Nicord/releases/download",
             "not a url",
         ] {
             assert!(validate_asset_url(bad).is_err(), "{bad} must be rejected");
@@ -1519,6 +1535,45 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(std::fs::read(&dest).unwrap().len(), 100);
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_checksums_requires_signature_for_every_release() {
+        // PR-04 review: the signature requirement must not be gated
+        // on the release tag — the tag is publisher-chosen metadata
+        // from the same JSON the signature protects. A release
+        // below the old v0.2.0 threshold with no .sig asset must
+        // fail closed too, even when its SHA-256 would match.
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; // sha256("abc")
+        let checksums = format!("{hash}  test.zip\n");
+        let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(checksums.as_bytes());
+        let url = serve_once(response);
+        let dir = std::env::temp_dir().join(format!("nicord-sig-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("test.zip");
+        std::fs::write(&zip_path, b"abc").unwrap();
+        let info = ReleaseInfo {
+            tag: "v0.1.5".to_string(),
+            version: Version {
+                major: 0,
+                minor: 1,
+                patch: 5,
+            },
+            asset: ReleaseAsset {
+                name: "test.zip".to_string(),
+                url: url.clone(),
+                size: Some(3),
+            },
+            checksums_url: Some(url),
+            signature_url: None,
+        };
+        let result = download_and_verify_checksums(&info, &zip_path, &dir).await;
+        assert!(
+            result.is_err(),
+            "unsigned release must fail closed, got {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Build a tiny zip in memory: Nicord.exe + README.txt + a
