@@ -93,6 +93,14 @@ pub struct SendMessageBody {
     pub flags: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll: Option<serde_json::Value>,
+    /// Client nonce (PR-02 / B1-D03): Discord dedupes create-message
+    /// requests carrying the same nonce, so a retry after a lost
+    /// response (timeout/5xx after the server already accepted the
+    /// message) does not create a second message. One nonce per
+    /// logical send, kept identical across its retries — see
+    /// `send_message_with_retry`. `None` omits the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
 }
 
 /// The `allowed_mentions` object of a Discord message: which
@@ -392,6 +400,7 @@ impl DiscordClient {
         embeds: &[crate::embed::Embed],
         opts: &SendOptions,
         poll: Option<&crate::poll::Poll>,
+        nonce: &str,
     ) -> Result<SentMessage, DiscordError> {
         let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
         let body = SendMessageBody {
@@ -404,6 +413,11 @@ impl DiscordClient {
             allowed_mentions: opts.allowed_mentions(),
             flags: opts.flags(),
             poll: poll.map(|p| p.to_json()),
+            nonce: if nonce.is_empty() {
+                None
+            } else {
+                Some(nonce.to_string())
+            },
         };
         let resp = self
             .http
@@ -420,6 +434,7 @@ impl DiscordClient {
     /// JSON body as `send_message_with_embeds`, carried as the
     /// `payload_json` part of a multipart request. Empty `files`
     /// behaves like a plain send (callers branch on that).
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_message_with_files(
         &self,
         channel_id: &str,
@@ -428,6 +443,7 @@ impl DiscordClient {
         opts: &SendOptions,
         poll: Option<&crate::poll::Poll>,
         files: &[AttachedFile],
+        nonce: &str,
     ) -> Result<SentMessage, DiscordError> {
         let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
         let body = SendMessageBody {
@@ -440,6 +456,11 @@ impl DiscordClient {
             allowed_mentions: opts.allowed_mentions(),
             flags: opts.flags(),
             poll: poll.map(|p| p.to_json()),
+            nonce: if nonce.is_empty() {
+                None
+            } else {
+                Some(nonce.to_string())
+            },
         };
         let payload_json =
             serde_json::to_string(&body).map_err(|e| DiscordError::Other(e.to_string()))?;
@@ -490,6 +511,8 @@ impl DiscordClient {
             allowed_mentions: opts.allowed_mentions(),
             flags: opts.flags(),
             poll: None,
+            // Edits are idempotent by message id; no nonce.
+            nonce: None,
         };
         let resp = self
             .http
@@ -1242,6 +1265,7 @@ mod tests {
             allowed_mentions: opts.allowed_mentions(),
             flags: opts.flags(),
             poll: None,
+            nonce: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["allowed_mentions"]["parse"][0], "users");
@@ -1257,6 +1281,7 @@ mod tests {
             allowed_mentions: opts.allowed_mentions(),
             flags: opts.flags(),
             poll: None,
+            nonce: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("allowed_mentions").is_none());
@@ -1276,9 +1301,39 @@ mod tests {
             allowed_mentions: None,
             flags: None,
             poll: Some(poll.to_json()),
+            nonce: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["poll"]["question"]["text"], "Q?");
         assert_eq!(json["poll"]["duration"], 24);
+    }
+
+    #[test]
+    fn send_message_body_nonce_serializes_when_set_and_omits_when_none() {
+        // PR-02 (B1-D03): a retry must carry the same nonce as the
+        // first attempt, so Discord can dedupe a message it already
+        // accepted. The field is omitted entirely when unset.
+        let body = SendMessageBody {
+            content: "hi".to_string(),
+            embeds: None,
+            allowed_mentions: None,
+            flags: None,
+            poll: None,
+            nonce: Some("123456789012345678".to_string()),
+        };
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["nonce"], "123456789012345678");
+        let body = SendMessageBody {
+            content: "hi".to_string(),
+            embeds: None,
+            allowed_mentions: None,
+            flags: None,
+            poll: None,
+            nonce: None,
+        };
+        let json = serde_json::to_value(&body).unwrap();
+        assert!(json.get("nonce").is_none());
+        // Nonces are unique per logical send.
+        assert_ne!(make_nonce(), make_nonce());
     }
 }

@@ -529,13 +529,19 @@ impl MessageSender {
         embeds: &[crate::embed::Embed],
         opts: &SendOptions,
         poll: Option<&crate::poll::Poll>,
+        nonce: &str,
     ) -> Result<SentMessage, DiscordError> {
         match self {
             MessageSender::User(c) => {
-                c.send_message_with_embeds(channel_id, content, embeds, opts, poll)
+                c.send_message_with_embeds(channel_id, content, embeds, opts, poll, nonce)
                     .await
             }
             MessageSender::Webhook(c) => {
+                // Webhook execute has no nonce field: Discord cannot
+                // dedupe webhook retries by nonce (PR-02 remaining
+                // risk — the run-level intent in PR-01 is the guard
+                // there). The parameter is intentionally ignored.
+                let _ = nonce;
                 c.send_message_with_embeds(content, embeds, opts, poll)
                     .await
             }
@@ -544,6 +550,7 @@ impl MessageSender {
 
     /// Send text with file attachments (idea #4). Empty `files`
     /// behaves like a plain send (callers branch on that).
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_with_files(
         &self,
         channel_id: &str,
@@ -552,13 +559,15 @@ impl MessageSender {
         opts: &SendOptions,
         poll: Option<&crate::poll::Poll>,
         files: &[AttachedFile],
+        nonce: &str,
     ) -> Result<SentMessage, DiscordError> {
         match self {
             MessageSender::User(c) => {
-                c.send_message_with_files(channel_id, content, embeds, opts, poll, files)
+                c.send_message_with_files(channel_id, content, embeds, opts, poll, files, nonce)
                     .await
             }
             MessageSender::Webhook(c) => {
+                let _ = nonce;
                 c.send_message_with_files(content, embeds, opts, poll, files)
                     .await
             }
