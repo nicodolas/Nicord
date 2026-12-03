@@ -232,9 +232,10 @@ impl Keyring for OsKeyring {
         // The worker thread gets its own copy of the secret, so
         // that copy is a `Zeroizing<String>`: an ordinary `String`
         // would be dropped without wiping and leave the plaintext
-        // in freed heap memory (T2-PR9-03). The caller's buffer is
-        // already wiped by its own `Zeroizing`; this covers the
-        // clone the thread boundary forces us to make.
+        // in freed heap memory (T2-PR9-03). Only this clone is
+        // wiped — `set` takes `&str` and never touches the
+        // caller's buffer, so a caller passing a plain `String`
+        // must wipe its own copy (A2-PR9-03).
         let secret = Zeroizing::new(secret.to_string());
         on_keyring_thread(move || {
             let e = keyring::Entry::new(KEYRING_SERVICE, &entry).map_err(|e| e.to_string())?;
@@ -288,7 +289,10 @@ fn blob_key_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
         Ok(b64) => {
             // T2-PR9-04: the decoded bytes ARE the KEK — decode
             // straight into a zeroizing buffer so no plain `Vec`
-            // copy of the key is dropped unwiped.
+            // copy of the key is dropped unwiped. A3-PR9-01: the
+            // base64 string itself is key material too (it
+            // decodes straight to the KEK), so wrap it as well.
+            let b64 = Zeroizing::new(b64);
             if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
                 if bytes.len() == 32 {
                     let mut key = Zeroizing::new([0u8; 32]);
@@ -330,7 +334,7 @@ fn generate_and_store_kek(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
         // too — keep it in a zeroizing buffer until `set` returns.
         let encoded = Zeroizing::new(B64.encode(key.as_slice()));
         match kr.set(ENTRY_MACHINE_KEK, &encoded) {
-            Ok(()) => return key,
+            Ok(()) => return verify_stored_kek(kr, key),
             Err(e) => tracing::warn!(
                 "không lưu được khóa máy vào khóa hệ thống ({e}); secret sẽ mã bằng khóa suy ra từ máy"
             ),
@@ -346,6 +350,47 @@ fn generate_and_store_kek(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
     machine_key()
 }
 
+/// After storing a fresh KEK, read the entry back and use the
+/// stored value (A2-PR9-02). `KEK_INIT_MUTEX` only serializes
+/// callers inside one process: two Nicord processes starting at
+/// once can both observe "no KEK yet", generate different keys,
+/// and the last writer wins — blobs encrypted with the loser's
+/// key would become unreadable as soon as every later read sees
+/// the winner's key. Reading back closes that hole for the
+/// common interleavings: whatever is actually stored is what
+/// the blob is encrypted with, so both processes converge on
+/// the same (last-written) key. A residual millisecond race
+/// remains — a third writer landing between our `set` and this
+/// read-back — but the window shrinks from "any interleaving"
+/// to a single keyring round-trip, and a mismatch is warned
+/// about instead of silent. When the read-back fails or holds
+/// garbage, keep the key we just stored: the `set` succeeded,
+/// so it is almost certainly what is in the store.
+fn verify_stored_kek(kr: &dyn Keyring, generated: Zeroizing<[u8; 32]>) -> Zeroizing<[u8; 32]> {
+    match kr.get(ENTRY_MACHINE_KEK) {
+        Ok(b64) => {
+            let b64 = Zeroizing::new(b64);
+            if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
+                if bytes.len() == 32 {
+                    let mut stored = Zeroizing::new([0u8; 32]);
+                    stored.copy_from_slice(&bytes);
+                    if *stored != *generated {
+                        tracing::warn!(
+                            "khóa máy trong khóa hệ thống khác với khóa vừa tạo — có thể một tiến trình Nicord khác đã tạo khóa trước; dùng khóa đang lưu để blob giải mã được"
+                        );
+                    }
+                    return stored;
+                }
+            }
+            tracing::warn!(
+                "không đọc lại được khóa máy vừa lưu (giá trị hỏng) — dùng khóa vừa tạo"
+            );
+            generated
+        }
+        Err(_) => generated,
+    }
+}
+
 /// Resolve the blob key for READING only (T2-PR9-07): at most one
 /// keyring probe (`get`). When the KEK cannot be retrieved — no
 /// entry, a corrupt entry, or an uncertain read — go straight to
@@ -358,6 +403,8 @@ fn blob_key_for_decrypt_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
         Ok(b64) => {
             // T2-PR9-04: same as `blob_key_with` — the decoded KEK
             // must never sit in a plain `Vec` that drops unwiped.
+            // A3-PR9-01: wrap the base64 string too, as above.
+            let b64 = Zeroizing::new(b64);
             if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
                 if bytes.len() == 32 {
                     let mut key = Zeroizing::new([0u8; 32]);
@@ -660,16 +707,20 @@ mod tests {
         // it reports a usable stored KEK and nothing else.
         let kr = MockKeyring::new(true);
         assert!(!machine_kek_available_with(&kr));
+        // Probing an empty store creates no entry.
+        assert!(!kr.contains(ENTRY_MACHINE_KEK));
         // A valid 32-byte KEK, stored the way the blob path
         // stores it, is reported available.
         let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
         assert!(!stored.starts_with(KEYRING_PREFIX));
         assert!(machine_kek_available_with(&kr));
-        // Probing never creates or changes the entry.
-        assert_eq!(
-            kr.get(ENTRY_MACHINE_KEK).unwrap(),
-            kr.stored_value(ENTRY_MACHINE_KEK).unwrap()
-        );
+        // Probing never creates or changes the entry (A3-PR9-04):
+        // capture the stored value BEFORE the probe and compare
+        // after — the old assertion only compared two post-probe
+        // reads, so a probe that overwrote the entry still passed.
+        let before = kr.stored_value(ENTRY_MACHINE_KEK).unwrap();
+        assert!(machine_kek_available_with(&kr));
+        assert_eq!(kr.stored_value(ENTRY_MACHINE_KEK).unwrap(), before);
     }
 
     #[test]
@@ -724,6 +775,61 @@ mod tests {
         // The blob is NOT encrypted with the derived key: the
         // legacy path alone must fail on it.
         assert!(decrypt_token(&stored).is_err());
+    }
+
+    /// Test-only keyring whose KEK `set` stores a fixed different
+    /// value, simulating another Nicord process overwriting our
+    /// KEK between our `set` and our read-back (A2-PR9-02).
+    struct OverwritingKekKeyring {
+        inner: MockKeyring,
+        winner_b64: String,
+    }
+
+    impl Keyring for OverwritingKekKeyring {
+        fn available(&self) -> bool {
+            self.inner.available()
+        }
+
+        fn get(&self, entry: &str) -> Result<String, KeyringError> {
+            self.inner.get(entry)
+        }
+
+        fn set(&self, entry: &str, secret: &str) -> Result<(), String> {
+            if entry == ENTRY_MACHINE_KEK {
+                self.inner.set(entry, &self.winner_b64)
+            } else {
+                self.inner.set(entry, secret)
+            }
+        }
+
+        fn delete(&self, entry: &str) -> Result<(), String> {
+            self.inner.delete(entry)
+        }
+    }
+
+    #[test]
+    fn kek_init_uses_the_stored_key_when_another_process_wins() {
+        // A2-PR9-02: if another process overwrites the KEK entry
+        // between our generate and our read-back, the blob must be
+        // encrypted with the stored (winner's) key — otherwise it
+        // becomes undecryptable as soon as every later read sees
+        // the winner's key.
+        let winner = [9u8; 32];
+        let kr = OverwritingKekKeyring {
+            inner: MockKeyring::new(true),
+            winner_b64: B64.encode(winner),
+        };
+        let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
+        // The blob decrypts with the stored (winner's) KEK...
+        assert_eq!(decrypt_with_key(&winner, &stored).unwrap(), "tok-123");
+        // ...and through the normal read path, which only ever
+        // sees the winner's KEK.
+        assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+        // The stored entry is the winner's key.
+        assert_eq!(
+            kr.inner.stored_value(ENTRY_MACHINE_KEK).unwrap(),
+            B64.encode(winner)
+        );
     }
 
     #[test]
