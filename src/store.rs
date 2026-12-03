@@ -363,6 +363,18 @@ impl Store {
         // so the -wal/-shm sidecars are safe.
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| format!("không đặt được chế độ WAL: {e}"))?;
+        Self::init_schema(&conn)?;
+        Ok(Self {
+            db: Mutex::new(conn),
+        })
+    }
+
+    /// Create the tables / columns / indexes every store needs.
+    /// Shared by [`Store::open_at`] and [`Store::open_memory`] so the
+    /// two can never drift apart when the schema changes (A2-PR10-02:
+    /// `open_memory` used to carry a second hand-written copy of this
+    /// DDL). Runs idempotently on every open.
+    fn init_schema(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS scenarios (
                 id TEXT PRIMARY KEY,
@@ -412,11 +424,9 @@ impl Store {
         // message_id/destination_id columns (CREATE TABLE IF NOT
         // EXISTS never adds them). Guarded by a PRAGMA check, so
         // running it on every open is safe.
-        Self::ensure_send_log_columns(&conn)?;
-        Self::ensure_send_log_indexes(&conn)?;
-        Ok(Self {
-            db: Mutex::new(conn),
-        })
+        Self::ensure_send_log_columns(conn)?;
+        Self::ensure_send_log_indexes(conn)?;
+        Ok(())
     }
 
     /// Add `message_id` / `destination_id` to `send_logs` when an
@@ -473,20 +483,14 @@ impl Store {
     /// A plain `pub` fn, not `#[cfg(test)]`: integration tests in
     /// `tests/` link the library built without `cfg(test)`, so a
     /// test-gated constructor would be invisible to them. Production
-    /// code never calls this (it uses `Store::open`).
+    /// code never calls this (it uses `Store::open`). `#[doc(hidden)]`
+    /// marks it as test support, not public API. The schema comes
+    /// from the shared [`Store::init_schema`] (A2-PR10-02), never a
+    /// second hand-written copy.
+    #[doc(hidden)]
     pub fn open_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "CREATE TABLE scenarios (id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE send_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, scenario_id TEXT, scenario_name TEXT, channel_id TEXT, status TEXT, detail TEXT, message_id TEXT, destination_id TEXT, created_at TEXT NOT NULL);
-             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE destinations (id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE send_intents (id TEXT PRIMARY KEY, scenario_id TEXT NOT NULL, due TEXT NOT NULL, status TEXT NOT NULL, nonce TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS idx_send_intents_scenario_due ON send_intents (scenario_id, due);",
-        )
-        .map_err(|e| e.to_string())?;
-        Self::ensure_send_log_indexes(&conn)?;
+        Self::init_schema(&conn)?;
         Ok(Self {
             db: Mutex::new(conn),
         })
@@ -1682,6 +1686,47 @@ mod tests {
         let loaded = store.load_scenarios().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "roundtrip");
+    }
+
+    #[test]
+    fn open_memory_builds_the_same_schema_as_open_at() {
+        // A2-PR10-02: `open_memory` used to carry its own hand-written
+        // DDL; it now shares `init_schema` with `open_at`, so the
+        // in-memory store must have every table, the migrated
+        // columns, and the indexes — verified against a file store
+        // opened through `open_at` on the same connection SQL.
+        let mem = Store::open_memory().unwrap();
+        let schema_of = |store: &Store| -> Vec<String> {
+            let conn = store.db.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type || ':' || name FROM sqlite_master
+                     WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+                )
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("nicord-schema-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = Store::open_at(&dir.join("check.db")).unwrap();
+        assert_eq!(schema_of(&mem), schema_of(&file));
+        // The migrated columns are present in both.
+        for store in [&mem, &file] {
+            let conn = store.db.lock().unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(send_logs)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(cols.contains(&"message_id".to_string()), "cols: {cols:?}");
+            assert!(
+                cols.contains(&"destination_id".to_string()),
+                "cols: {cols:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
