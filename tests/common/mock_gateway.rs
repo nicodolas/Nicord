@@ -16,6 +16,9 @@ use tokio_tungstenite::{accept_async, tungstenite::protocol::Message};
 
 /// A scripted mock gateway. Serves a single connection: HELLO →
 /// (client IDENTIFY) → READY, then records further client messages.
+/// READY is only sent when the first client frame is an IDENTIFY
+/// (op 2) — a client that never identifies must not pass a gateway
+/// connection test (A2-PR10-04).
 pub struct MockGateway {
     addr: SocketAddr,
     received: Arc<Mutex<Vec<String>>>,
@@ -50,16 +53,22 @@ impl MockGateway {
                 return;
             }
             let mut sent_ready = false;
+            let mut first_frame = true;
             while let Some(msg) = ws.next().await {
                 let Ok(Message::Text(text)) = msg else {
                     // Close frame, error, or end of stream: done.
                     break;
                 };
+                // READY only answers a first-frame IDENTIFY (op 2):
+                // a heartbeat, a resume, or any other first frame
+                // gets recorded but no READY (A2-PR10-04).
+                let is_identify = first_frame && is_identify_frame(&text);
+                first_frame = false;
                 recorded
                     .lock()
                     .expect("mock gateway log poisoned")
                     .push(text.to_string());
-                if !sent_ready {
+                if is_identify && !sent_ready {
                     sent_ready = true;
                     // READY (op 0, type READY) with a fixed session id.
                     let ready = serde_json::json!({
@@ -93,4 +102,13 @@ impl MockGateway {
             .expect("mock gateway log poisoned")
             .clone()
     }
+}
+
+/// Whether a client frame is an IDENTIFY (op 2). Anything else —
+/// a heartbeat, a resume, a malformed frame — is not an identify,
+/// so the mock must not answer it with READY (A2-PR10-04).
+fn is_identify_frame(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(|v| v.get("op").and_then(|op| op.as_u64()) == Some(2))
+        .unwrap_or(false)
 }
