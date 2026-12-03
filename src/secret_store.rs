@@ -286,7 +286,10 @@ fn blob_key_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
     let _init_guard = KEK_INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     match kr.get(ENTRY_MACHINE_KEK) {
         Ok(b64) => {
-            if let Ok(bytes) = B64.decode(b64.trim()) {
+            // T2-PR9-04: the decoded bytes ARE the KEK — decode
+            // straight into a zeroizing buffer so no plain `Vec`
+            // copy of the key is dropped unwiped.
+            if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
                 if bytes.len() == 32 {
                     let mut key = Zeroizing::new([0u8; 32]);
                     key.copy_from_slice(&bytes);
@@ -323,7 +326,10 @@ fn generate_and_store_kek(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(&mut *key);
     if kr.available() {
-        match kr.set(ENTRY_MACHINE_KEK, &B64.encode(key.as_slice())) {
+        // T2-PR9-04: the base64 form of the KEK is key material
+        // too — keep it in a zeroizing buffer until `set` returns.
+        let encoded = Zeroizing::new(B64.encode(key.as_slice()));
+        match kr.set(ENTRY_MACHINE_KEK, &encoded) {
             Ok(()) => return key,
             Err(e) => tracing::warn!(
                 "không lưu được khóa máy vào khóa hệ thống ({e}); secret sẽ mã bằng khóa suy ra từ máy"
@@ -350,7 +356,9 @@ fn generate_and_store_kek(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
 fn blob_key_for_decrypt_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
     match kr.get(ENTRY_MACHINE_KEK) {
         Ok(b64) => {
-            if let Ok(bytes) = B64.decode(b64.trim()) {
+            // T2-PR9-04: same as `blob_key_with` — the decoded KEK
+            // must never sit in a plain `Vec` that drops unwiped.
+            if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
                 if bytes.len() == 32 {
                     let mut key = Zeroizing::new([0u8; 32]);
                     key.copy_from_slice(&bytes);

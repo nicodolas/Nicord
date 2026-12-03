@@ -126,6 +126,8 @@ fn export_key(
     salt: &[u8],
     iterations: u32,
 ) -> Result<Zeroizing<[u8; 32]>, String> {
+    // T2-PR9-04: `pbkdf2_hmac_sha256` returns a `Zeroizing` buffer,
+    // so the derived key is wiped when this copy drops, too.
     let dk = pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, iterations, 32)?;
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&dk);

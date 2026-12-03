@@ -16,6 +16,7 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
+use sha2::digest::generic_array::GenericArray;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -51,9 +52,13 @@ pub fn machine_key() -> Zeroizing<[u8; 32]> {
     hasher.update(b"nicord-machine-key-v1");
     hasher.update(machine_id.trim().as_bytes());
     hasher.update(user.as_bytes());
-    let out = hasher.finalize();
+    // T2-PR9-04: the digest IS the key — `finalize_into` writes
+    // it straight into the zeroizing buffer, so no plain
+    // `GenericArray` copy of the digest ever exists to be dropped
+    // unwiped (`Zeroizing` cannot wrap a `GenericArray`: it lacks
+    // `DefaultIsZeroes`).
     let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&out[..32]);
+    hasher.finalize_into(GenericArray::from_mut_slice(&mut *key));
     key
 }
 
@@ -118,9 +123,10 @@ fn legacy_machine_key_from(machine_id: &str, user: &str) -> Zeroizing<[u8; 32]> 
     hasher.update(b"nicord-machine-key-v1");
     hasher.update(machine_id.trim().as_bytes());
     hasher.update(user.as_bytes());
-    let out = hasher.finalize();
+    // T2-PR9-04: see `machine_key` — hash straight into the
+    // zeroizing buffer, never into a plain digest value.
     let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&out[..32]);
+    hasher.finalize_into(GenericArray::from_mut_slice(&mut *key));
     key
 }
 
@@ -208,16 +214,20 @@ fn map_decrypt_error(e: String) -> String {
 /// vectors. Portable exports use 600,000 iterations (OWASP's
 /// recommendation for PBKDF2-HMAC-SHA256); export/import are
 /// infrequent, so the ~0.2s cost is acceptable.
+///
+/// T2-PR9-04: the output IS the derived key, so it is returned in
+/// a `Zeroizing` buffer — a plain `Vec<u8>` would leave a heap
+/// copy of the key behind at every call site.
 pub fn pbkdf2_hmac_sha256(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
     out_len: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Zeroizing<Vec<u8>>, String> {
     if iterations == 0 {
         return Err("số vòng lặp PBKDF2 phải > 0".to_string());
     }
-    let mut out = vec![0u8; out_len];
+    let mut out = Zeroizing::new(vec![0u8; out_len]);
     pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut out);
     Ok(out)
 }
