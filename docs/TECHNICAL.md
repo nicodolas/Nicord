@@ -719,16 +719,25 @@ values, matching counters.
   reqwest errors pass through `without_url()`.
 - **Fences.** HTTPS only (strict parser: rejects http,
   userinfo, fragments, whitespace, bad ports; allows explicit
-  ports, IP literals, and localhost). Optional host allowlist
+  ports and IP literals). Optional host allowlist
   in `AppConfig.api_allowed_hosts`, mirrored live into the
   engine (same RwLock pattern as the anti-ban config; empty =
   any HTTPS host; a leading-dot entry matches subdomains but
-  not the bare domain). Per-fetch timeout (default 10 s, 1–60),
-  1 MiB streaming response cap (refused as soon as crossed),
-  no auth, no cookies, no redirects beyond reqwest's default.
+  not the bare domain). SSRF fence: the host is resolved before
+  the fetch and every resolved address must be a public IP
+  (loopback, private, link-local, CGNAT, multicast,
+  documentation and other IANA special-purpose ranges are
+  rejected — `localhost` and private addresses never fetch);
+  the connection is pinned to the first validated address, so
+  DNS cannot change between the check and the connect, and
+  proxies are disabled for the API client. Redirects are
+  followed manually (max 10) with the same checks on every hop.
+  One overall deadline (default 10 s, 1–60) covers DNS, every
+  hop, and the body read; 1 MiB streaming response cap (refused
+  as soon as crossed); extracted values are capped at 2000
+  characters (Discord's message limit); no auth, no cookies.
   The allowlist is persisted in config and carried by
-  export/import. SSRF is the user's responsibility: the
-  endpoints are their own, on their own machine.
+  export/import.
 - **Failure policy.** Per node: "skip" (default) writes a
   failure row naming the host and variable, consumes the turn
   via the `skip:` taxonomy (no engine-pause escalation), and
