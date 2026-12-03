@@ -385,29 +385,40 @@ fn generate_and_store_kek(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
 /// a blob encrypted with the unverified key would not decrypt.
 /// Return the derived key instead — it always decrypts through
 /// the existing fallback chain.
+///
+/// A read-back that errors is retried once first (A11-PR9-01):
+/// the `set` just succeeded, so a single transient glitch must
+/// not turn the blob into a derived-key one while a valid KEK
+/// sits in the store — the next startup's health check would
+/// read the KEK fine and stop warning about that blob. A garbage
+/// value is not retried (the entry itself is corrupt, not the
+/// read). Only two consecutive read failures fall back to the
+/// derived key; that residual case is documented at the T2-PR9-05
+/// premise in `health.rs`.
 fn verify_stored_kek(kr: &dyn Keyring, generated: Zeroizing<[u8; 32]>) -> Zeroizing<[u8; 32]> {
-    match kr.get(ENTRY_MACHINE_KEK) {
-        Ok(b64) => {
-            if let Some(stored) = decode_kek(b64) {
-                if *stored != *generated {
-                    tracing::warn!(
-                        "khóa máy trong khóa hệ thống khác với khóa vừa tạo — có thể một tiến trình Nicord khác đã tạo khóa trước; dùng khóa đang lưu để blob giải mã được"
-                    );
+    for _ in 0..2 {
+        match kr.get(ENTRY_MACHINE_KEK) {
+            Ok(b64) => {
+                if let Some(stored) = decode_kek(b64) {
+                    if *stored != *generated {
+                        tracing::warn!(
+                            "khóa máy trong khóa hệ thống khác với khóa vừa tạo — có thể một tiến trình Nicord khác đã tạo khóa trước; dùng khóa đang lưu để blob giải mã được"
+                        );
+                    }
+                    return stored;
                 }
-                return stored;
+                tracing::warn!(
+                    "không đọc lại được khóa máy vừa lưu (giá trị hỏng) — dùng khóa suy ra từ máy để blob giải mã được"
+                );
+                return machine_key();
             }
-            tracing::warn!(
-                "không đọc lại được khóa máy vừa lưu (giá trị hỏng) — dùng khóa suy ra từ máy để blob giải mã được"
-            );
-            machine_key()
-        }
-        Err(_) => {
-            tracing::warn!(
-                "không đọc lại được khóa máy vừa lưu — dùng khóa suy ra từ máy để blob giải mã được"
-            );
-            machine_key()
+            Err(_) => continue,
         }
     }
+    tracing::warn!(
+        "không đọc lại được khóa máy vừa lưu — dùng khóa suy ra từ máy để blob giải mã được"
+    );
+    machine_key()
 }
 
 /// Resolve the blob key for READING only (T2-PR9-07): at most one
@@ -830,6 +841,46 @@ mod tests {
         }
     }
 
+    /// Test-only keyring whose KEK `get` fails exactly once
+    /// after a successful KEK `set`, then behaves normally —
+    /// a single transient read glitch between our `set` and
+    /// the read-back in `verify_stored_kek` (A11-PR9-01). The
+    /// first `get` (before any `set`) is unaffected: the failure
+    /// is only armed by a successful KEK `set`.
+    struct FlakyReadbackKeyring {
+        inner: MockKeyring,
+        fail_next: std::sync::Mutex<bool>,
+    }
+
+    impl Keyring for FlakyReadbackKeyring {
+        fn available(&self) -> bool {
+            self.inner.available()
+        }
+
+        fn get(&self, entry: &str) -> Result<String, KeyringError> {
+            if entry == ENTRY_MACHINE_KEK {
+                let mut fail = self.fail_next.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Err(KeyringError::Other("read-back lỗi thoáng qua".to_string()));
+                }
+            }
+            self.inner.get(entry)
+        }
+
+        fn set(&self, entry: &str, secret: &str) -> Result<(), String> {
+            let result = self.inner.set(entry, secret);
+            if entry == ENTRY_MACHINE_KEK && result.is_ok() {
+                *self.fail_next.lock().unwrap() = true;
+            }
+            result
+        }
+
+        fn delete(&self, entry: &str) -> Result<(), String> {
+            self.inner.delete(entry)
+        }
+    }
+
     /// Test-only keyring whose KEK `set` stores a fixed garbage
     /// value, simulating a store that keeps a corrupt entry
     /// (A9-PR9-01).
@@ -915,6 +966,37 @@ mod tests {
             "tok-123"
         );
         assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+    }
+
+    #[test]
+    fn readback_retry_uses_stored_kek_after_transient_failure() {
+        // A11-PR9-01: a single transient read error between the
+        // KEK `set` and its read-back must NOT turn the blob into
+        // a derived-key one — the keyring still holds a valid KEK,
+        // and a blob encrypted with the derived key would be
+        // misclassified as KEK-backed by the next startup's
+        // health check (`machine_kek_available()` reads the KEK
+        // fine by then and suppresses the weak-protection
+        // warning). Retrying the read-back once recovers the
+        // stored KEK. Negative control: without the retry this
+        // test fails — the blob would decrypt with the derived
+        // key instead of the stored KEK.
+        let kr = FlakyReadbackKeyring {
+            inner: MockKeyring::new(true),
+            fail_next: std::sync::Mutex::new(false),
+        };
+        let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
+        // The blob is encrypted with the stored KEK, not the
+        // derived key: the derived-key path alone must fail.
+        let kek_b64 = kr.inner.stored_value(ENTRY_MACHINE_KEK).unwrap();
+        let kek_bytes = B64.decode(&kek_b64).unwrap();
+        assert_eq!(kek_bytes.len(), 32);
+        let mut kek = [0u8; 32];
+        kek.copy_from_slice(&kek_bytes);
+        assert_eq!(decrypt_with_key(&kek, &stored).unwrap(), "tok-123");
+        assert!(decrypt_token(&stored).is_err());
+        assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+        assert!(machine_kek_available_with(&kr));
     }
 
     #[test]

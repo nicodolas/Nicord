@@ -206,6 +206,15 @@ pub fn startup_checks(
     // reachable, so the heuristic is right for every blob the
     // current version writes.
     //
+    // A11-PR9-01: one residual hole remains in that premise —
+    // when the keyring accepts a KEK write but its read-back
+    // fails twice in a row, the blob is written with the derived
+    // key (`verify_stored_kek` retries once first) while a valid
+    // KEK stays in the store, so this check will not warn about
+    // that one blob. Closing it fully would need the blob to
+    // carry which key encrypted it, or a persistent fallback
+    // record — both out of scope for this PR.
+    //
     // A4-PR9-01: the blob kinds get separate issues because they
     // are fixed in different places — token/webhook blobs are
     // re-saved in Settings, destination URL blobs only on the
