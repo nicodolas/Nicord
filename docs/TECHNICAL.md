@@ -447,13 +447,16 @@ treated as "no update" and logged quietly — no error dialog.
   dead code under `-D warnings`. It is now gated
   `#[cfg(any(not(target_os = "windows"), test))]`, mirroring
   `validate_bat_value`'s gate on the Windows side.
-- Releases are cut from **tags on `main`** (no release branch):
-  bump `version` in `Cargo.toml`, commit on `main`, then
-  `git tag vX.Y.Z && git push origin vX.Y.Z`. The release workflow
-  builds the Windows zip (`Nicord-vX.Y.Z-windows-x64.zip` — the
-  name must match `expected_asset_name` in `src/updater.rs`) and
-  publishes a `SHA256SUMS.txt` asset (`"<hash>  <filename>"`)
-  that the in-app updater verifies before extracting.
+- Releases are cut from **tags on `product`** (the release branch;
+  `main` is the development branch): bump `version` in
+  `Cargo.toml`, commit on `main`, merge `main` into `product`,
+  then on `product` run `git tag vX.Y.Z && git push origin vX.Y.Z`.
+  The release workflow builds the Windows zip
+  (`Nicord-vX.Y.Z-windows-x64.zip` — the name must match
+  `expected_asset_name` in `src/updater.rs`) and publishes a
+  `SHA256SUMS.txt` asset (`"<hash>  <filename>"`) plus a
+  `SHA256SUMS.txt.sig` Ed25519 signature, which the in-app updater
+  verifies (signature first, then the zip hash) before extracting.
 - No release has been cut yet, so the release workflow has never
   run end to end. Cutting the first tag is an explicit decision,
   not a routine step.
