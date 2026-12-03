@@ -4,7 +4,7 @@
 //! User secrets are stored through `secret_store`, which prefers the
 //! OS keyring and falls back to these machine-key functions. The
 //! fallback blob key is a random KEK held in the OS keyring when
-//! available (see `secret_store::machine blob`); `machine_key`
+//! available (see `secret_store::blob_key_with`); `machine_key`
 //! below is only the last-resort derivation for when the keyring
 //! itself is unreachable. Use `encrypt_token`/`decrypt_token`
 //! directly only for the fallback path and for values that are not
