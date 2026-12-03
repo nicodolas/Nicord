@@ -390,10 +390,12 @@ mod tests {
         if *legacy_machine_key() != *machine_key() {
             // On this machine the two derivations differ, so the
             // current key alone must NOT open the legacy blob —
-            // proving the legacy attempt is what saves it. (On
-            // macOS the derivations coincide and this check is
-            // skipped; the fixture test above still pins the
-            // legacy derivation itself.)
+            // proving the legacy attempt is what saves it. (Since
+            // A6-PR9-01 this check runs on every platform,
+            // including macOS: the current macOS derivation uses
+            // the real UID, so it no longer coincides with the
+            // legacy env-based derivation. The fixture test above
+            // still pins the legacy derivation itself.)
             assert!(decrypt_with_key(&machine_key(), &blob).is_err());
         }
         assert_eq!(decrypt_token(&blob).unwrap(), "old-secret");

@@ -39,28 +39,27 @@ pub struct HealthIssue {
 /// into a "+N nữa" line so a big setup cannot flood the Dashboard.
 const MAX_ROWS_PER_KIND: usize = 5;
 
-/// Run every startup check. `destinations` and `scenarios` are the
-/// currently loaded lists; `config` is the loaded config.
-/// `kek_accessible` says whether a usable machine KEK could be
-/// read from the OS keyring (see
-/// `crate::secret_store::machine_kek_available`); when it is true,
-/// machine blobs are presumed KEK-backed and are not counted as
-/// unprotected. The order is worst-first (errors, then warnings,
-/// then info).
-///
 /// Count machine-blob secrets stored in Settings-reachable places
-/// (account token, webhook URL, destination URLs): a value counts
-/// when it is non-empty and is not a `kr:` keyring reference
-/// (A3-PR9-05).
-pub fn count_settings_blobs(config: &AppConfig, destinations: &[Destination]) -> usize {
+/// (account token, webhook URL): a value counts when it is
+/// non-empty and is not a `kr:` keyring reference (A3-PR9-05).
+/// Destination URLs are counted separately (A9-PR9-03): they can
+/// only be re-saved on the Destinations screen, not in Settings.
+pub fn count_settings_blobs(config: &AppConfig) -> usize {
     (!config.encrypted_token.trim().is_empty() && !config.encrypted_token.starts_with("kr:"))
         as usize
         + (!config.encrypted_webhook_url.trim().is_empty()
             && !config.encrypted_webhook_url.starts_with("kr:")) as usize
-        + destinations
-            .iter()
-            .filter(|d| !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:"))
-            .count()
+}
+
+/// Count machine-blob destination URLs (A9-PR9-03): a destination
+/// URL counts when it is non-empty and is not a `kr:` keyring
+/// reference. Split out of `count_settings_blobs` because a
+/// destination URL can only be re-saved on the Destinations screen.
+pub fn count_destination_blobs(destinations: &[Destination]) -> usize {
+    destinations
+        .iter()
+        .filter(|d| !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:"))
+        .count()
 }
 
 /// Count machine-blob API URL references in scenario nodes
@@ -94,9 +93,20 @@ pub fn has_machine_blob(
     destinations: &[Destination],
     scenarios: &[Scenario],
 ) -> bool {
-    count_settings_blobs(config, destinations) + count_scenario_api_blobs(scenarios) > 0
+    count_settings_blobs(config)
+        + count_destination_blobs(destinations)
+        + count_scenario_api_blobs(scenarios)
+        > 0
 }
 
+/// Run every startup check. `destinations` and `scenarios` are the
+/// currently loaded lists; `config` is the loaded config.
+/// `kek_accessible` says whether a usable machine KEK could be
+/// read from the OS keyring (see
+/// `crate::secret_store::machine_kek_available`); when it is true,
+/// machine blobs are presumed KEK-backed and are not counted as
+/// unprotected. The order is worst-first (errors, then warnings,
+/// then info).
 pub fn startup_checks(
     config: &AppConfig,
     destinations: &[Destination],
@@ -196,16 +206,22 @@ pub fn startup_checks(
     // reachable, so the heuristic is right for every blob the
     // current version writes.
     //
-    // A4-PR9-01: the two blob kinds get separate issues because
-    // they are fixed in different places — token/webhook/
-    // destination blobs are re-saved in Settings, while a scenario
-    // API URL blob can only be re-saved in the Builder node
-    // editor. One combined Settings-targeted issue used to send
-    // the user to a screen that cannot fix an API-only blob.
+    // A4-PR9-01: the blob kinds get separate issues because they
+    // are fixed in different places — token/webhook blobs are
+    // re-saved in Settings, destination URL blobs only on the
+    // Destinations screen (A9-PR9-03), and a scenario API URL blob
+    // only in the Builder node editor. One combined
+    // Settings-targeted issue used to send the user to a screen
+    // that cannot fix a destination or API-only blob.
     let settings_blobs = if kek_accessible {
         0
     } else {
-        count_settings_blobs(config, destinations)
+        count_settings_blobs(config)
+    };
+    let destination_blobs = if kek_accessible {
+        0
+    } else {
+        count_destination_blobs(destinations)
     };
     let api_blobs = if kek_accessible {
         0
@@ -219,6 +235,15 @@ pub fn startup_checks(
                 "Có {settings_blobs} secret đang lưu dạng mã hoá theo máy (không dùng khóa hệ thống) — chỉ chống xem qua loa. Mở khóa hệ thống rồi lưu lại secret để chuyển sang khóa hệ thống."
             ),
             target: Some(HealthTarget::Settings),
+        });
+    }
+    if destination_blobs > 0 {
+        issues.push(HealthIssue {
+            severity: Severity::Warning,
+            message: format!(
+                "Có {destination_blobs} địa chỉ đích đến đang lưu dạng mã hoá theo máy (không dùng khóa hệ thống) — chỉ chống xem qua loa. Mở màn hình Đích đến rồi lưu lại địa chỉ để chuyển sang khóa hệ thống."
+            ),
+            target: Some(HealthTarget::Destinations),
         });
     }
     if api_blobs > 0 {
@@ -444,9 +469,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_api_blobs_warn_separately() {
-        // A4-PR9-01: when both kinds exist, each gets its own
-        // issue pointing at the screen where it can be fixed.
+    fn destination_and_api_blobs_warn_separately() {
+        // A4-PR9-01 + A9-PR9-03: when both kinds exist, each gets
+        // its own issue pointing at the screen where it can be
+        // fixed — a destination URL blob targets Destinations
+        // (it used to be lumped into the Settings issue), an API
+        // URL blob targets Builder.
         use crate::scenario::{Node, NodeKind};
         let mut d = Destination::new("Kênh A");
         d.encrypted_url = "AAAA_nonce_and_ciphertext".to_string();
@@ -473,10 +501,54 @@ mod tests {
         );
         assert!(blob_issues
             .iter()
-            .any(|i| i.target == Some(HealthTarget::Settings)));
+            .any(|i| i.target == Some(HealthTarget::Destinations)));
         assert!(blob_issues
             .iter()
             .any(|i| i.target == Some(HealthTarget::Builder)));
+    }
+
+    #[test]
+    fn destination_blobs_warn_target_destinations_not_settings() {
+        // A9-PR9-03: a destination URL blob can only be re-saved
+        // on the Destinations screen, so its warning must target
+        // Destinations — a Settings-targeted issue would send the
+        // user to a screen that cannot fix it.
+        let mut d = Destination::new("Kênh A");
+        d.encrypted_url = "AAAA_nonce_and_ciphertext".to_string();
+        let mut cfg = webhook_config();
+        cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
+        let issues = startup_checks(&cfg, &[d], &[], false);
+        let blob_issues: Vec<_> = issues
+            .iter()
+            .filter(|i| i.message.contains("mã hoá theo máy"))
+            .collect();
+        assert_eq!(
+            blob_issues.len(),
+            1,
+            "expected one blob warning, got: {issues:?}"
+        );
+        assert_eq!(blob_issues[0].target, Some(HealthTarget::Destinations));
+    }
+
+    #[test]
+    fn token_blobs_still_warn_target_settings() {
+        // A9-PR9-03: the split must not move token blobs — the
+        // account token is re-saved in Settings, so its warning
+        // still targets Settings.
+        let mut cfg = webhook_config();
+        cfg.encrypted_token = "AAAA_nonce_and_ciphertext".to_string();
+        cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
+        let issues = startup_checks(&cfg, &[], &[], false);
+        let blob_issues: Vec<_> = issues
+            .iter()
+            .filter(|i| i.message.contains("mã hoá theo máy"))
+            .collect();
+        assert_eq!(
+            blob_issues.len(),
+            1,
+            "expected one blob warning, got: {issues:?}"
+        );
+        assert_eq!(blob_issues[0].target, Some(HealthTarget::Settings));
     }
 
     #[test]

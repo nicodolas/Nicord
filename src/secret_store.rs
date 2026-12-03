@@ -271,19 +271,6 @@ pub fn load_secret_with(stored: &str, kr: &dyn Keyring) -> Result<String, String
     decrypt_machine_blob_with(stored, kr)
 }
 
-/// The key a machine blob is encrypted with: the random KEK from
-/// the OS keyring when reachable, else the derived machine key
-/// (last resort — warns loudly, B2-D01/B2-D11). The returned key
-/// is wiped from RAM when it drops (`Zeroizing`, B2-D13).
-///
-/// Only a confirmed-missing or confirmed-corrupt KEK entry is
-/// replaced (T2-PR9-01): a read that fails for any other reason
-/// (timeout, locked store, backend error) falls back to the
-/// derived key WITHOUT overwriting the stored KEK, so a transient
-/// keyring failure can never destroy existing KEK-encrypted blobs.
-/// The whole get-then-maybe-set sequence runs under
-/// `KEK_INIT_MUTEX`, so concurrent callers generate at most one KEK.
-///
 /// Decode a stored KEK from its base64 form (A8-PR9-01): the rule
 /// "a usable KEK is base64 that decodes to exactly 32 bytes" used
 /// to be spelled out in four places (`blob_key_with`,
@@ -306,6 +293,18 @@ fn decode_kek(b64: String) -> Option<Zeroizing<[u8; 32]>> {
     Some(key)
 }
 
+/// The key a machine blob is encrypted with: the random KEK from
+/// the OS keyring when reachable, else the derived machine key
+/// (last resort — warns loudly, B2-D01/B2-D11). The returned key
+/// is wiped from RAM when it drops (`Zeroizing`, B2-D13).
+///
+/// Only a confirmed-missing or confirmed-corrupt KEK entry is
+/// replaced (T2-PR9-01): a read that fails for any other reason
+/// (timeout, locked store, backend error) falls back to the
+/// derived key WITHOUT overwriting the stored KEK, so a transient
+/// keyring failure can never destroy existing KEK-encrypted blobs.
+/// The whole get-then-maybe-set sequence runs under
+/// `KEK_INIT_MUTEX`, so concurrent callers generate at most one KEK.
 fn blob_key_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
     let _init_guard = KEK_INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     match kr.get(ENTRY_MACHINE_KEK) {
@@ -380,8 +379,12 @@ fn generate_and_store_kek(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
 /// read-back — but the window shrinks from "any interleaving"
 /// to a single keyring round-trip, and a mismatch is warned
 /// about instead of silent. When the read-back fails or holds
-/// garbage, keep the key we just stored: the `set` succeeded,
-/// so it is almost certainly what is in the store.
+/// garbage, do NOT keep the key we just generated (A9-PR9-01):
+/// it was never verified to be in the store, and the decrypt path
+/// falls back to the derived key for exactly those two cases, so
+/// a blob encrypted with the unverified key would not decrypt.
+/// Return the derived key instead — it always decrypts through
+/// the existing fallback chain.
 fn verify_stored_kek(kr: &dyn Keyring, generated: Zeroizing<[u8; 32]>) -> Zeroizing<[u8; 32]> {
     match kr.get(ENTRY_MACHINE_KEK) {
         Ok(b64) => {
@@ -394,11 +397,16 @@ fn verify_stored_kek(kr: &dyn Keyring, generated: Zeroizing<[u8; 32]>) -> Zeroiz
                 return stored;
             }
             tracing::warn!(
-                "không đọc lại được khóa máy vừa lưu (giá trị hỏng) — dùng khóa vừa tạo"
+                "không đọc lại được khóa máy vừa lưu (giá trị hỏng) — dùng khóa suy ra từ máy để blob giải mã được"
             );
-            generated
+            machine_key()
         }
-        Err(_) => generated,
+        Err(_) => {
+            tracing::warn!(
+                "không đọc lại được khóa máy vừa lưu — dùng khóa suy ra từ máy để blob giải mã được"
+            );
+            machine_key()
+        }
     }
 }
 
@@ -787,6 +795,70 @@ mod tests {
         winner_b64: String,
     }
 
+    /// Test-only keyring whose KEK `get` fails once an entry has
+    /// been stored, simulating a keyring read error between our
+    /// `set` and the read-back in `verify_stored_kek` (A9-PR9-01).
+    /// The first `get` (before any `set`) reports NotFound, so the
+    /// KEK path reaches the generate-and-verify step.
+    struct FailingReadbackKeyring {
+        inner: MockKeyring,
+        stored: std::sync::Mutex<bool>,
+    }
+
+    impl Keyring for FailingReadbackKeyring {
+        fn available(&self) -> bool {
+            self.inner.available()
+        }
+
+        fn get(&self, entry: &str) -> Result<String, KeyringError> {
+            if entry == ENTRY_MACHINE_KEK && *self.stored.lock().unwrap() {
+                return Err(KeyringError::Other("read-back lỗi".to_string()));
+            }
+            self.inner.get(entry)
+        }
+
+        fn set(&self, entry: &str, secret: &str) -> Result<(), String> {
+            let result = self.inner.set(entry, secret);
+            if entry == ENTRY_MACHINE_KEK && result.is_ok() {
+                *self.stored.lock().unwrap() = true;
+            }
+            result
+        }
+
+        fn delete(&self, entry: &str) -> Result<(), String> {
+            self.inner.delete(entry)
+        }
+    }
+
+    /// Test-only keyring whose KEK `set` stores a fixed garbage
+    /// value, simulating a store that keeps a corrupt entry
+    /// (A9-PR9-01).
+    struct CorruptKekKeyring {
+        inner: MockKeyring,
+    }
+
+    impl Keyring for CorruptKekKeyring {
+        fn available(&self) -> bool {
+            self.inner.available()
+        }
+
+        fn get(&self, entry: &str) -> Result<String, KeyringError> {
+            self.inner.get(entry)
+        }
+
+        fn set(&self, entry: &str, secret: &str) -> Result<(), String> {
+            if entry == ENTRY_MACHINE_KEK {
+                self.inner.set(entry, "không-phải-base64!!!")
+            } else {
+                self.inner.set(entry, secret)
+            }
+        }
+
+        fn delete(&self, entry: &str) -> Result<(), String> {
+            self.inner.delete(entry)
+        }
+    }
+
     impl Keyring for OverwritingKekKeyring {
         fn available(&self) -> bool {
             self.inner.available()
@@ -807,6 +879,42 @@ mod tests {
         fn delete(&self, entry: &str) -> Result<(), String> {
             self.inner.delete(entry)
         }
+    }
+
+    #[test]
+    fn unverified_kek_falls_back_to_derived_key_on_corrupt_readback() {
+        // A9-PR9-01: when the read-back value is corrupt, the entry
+        // does NOT hold our generated key — returning it would
+        // encrypt a blob nothing can decrypt (the decrypt path
+        // falls back to the derived key for a corrupt entry). The
+        // blob must be encrypted with the derived key instead, so
+        // the normal read path decrypts it.
+        let kr = CorruptKekKeyring {
+            inner: MockKeyring::new(true),
+        };
+        let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
+        assert_eq!(
+            decrypt_with_key(&machine_key(), &stored).unwrap(),
+            "tok-123"
+        );
+        assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+    }
+
+    #[test]
+    fn unverified_kek_falls_back_to_derived_key_on_failed_readback() {
+        // A9-PR9-01: same for a read-back that errors after a
+        // successful `set` — the key was never verified to be
+        // stored, so the blob must use the derived key.
+        let kr = FailingReadbackKeyring {
+            inner: MockKeyring::new(true),
+            stored: std::sync::Mutex::new(false),
+        };
+        let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
+        assert_eq!(
+            decrypt_with_key(&machine_key(), &stored).unwrap(),
+            "tok-123"
+        );
+        assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
     }
 
     #[test]
