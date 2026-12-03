@@ -62,15 +62,21 @@ pub fn machine_key() -> Zeroizing<[u8; 32]> {
     key
 }
 
-/// The OS user identity that goes into the machine key. On Unix
+/// The OS user identity that goes into the machine key. On Linux
 /// this is the REAL user id from `/proc/self/status` — never the
 /// `USER`/`USERNAME` environment variables, which any process can
-/// spoof (B2-D01). On Windows there is no machine-id file, so the
-/// username + computer name stand in (still weak — the KEK in the
-/// OS keyring is the real protection there); the env fallback on
-/// Unix only runs when `/proc` itself is unreadable, and it warns.
+/// spoof (B2-D01); the env fallback there only runs when `/proc`
+/// itself is unreadable, and it warns. On macOS there is no
+/// `/proc`, so the env fallback is the normal path, not an anomaly
+/// — it runs silently (T2-PR9-11: the old `#[cfg(unix)]` gate made
+/// the warning fire on every `machine_key()` call on macOS). The
+/// macOS input is unchanged (env `USER`/`USERNAME`), so the
+/// derived key does not change on macOS. On Windows there is no
+/// machine-id file, so the username + computer name stand in
+/// (still weak — the KEK in the OS keyring is the real protection
+/// there).
 fn real_user_id() -> String {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
@@ -84,6 +90,15 @@ fn real_user_id() -> String {
         tracing::warn!(
             "không đọc được UID thật từ /proc/self/status — dùng biến môi trường USER làm dự phòng"
         );
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "unknown".to_string())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // T2-PR9-11: no `/proc` on macOS — the env fallback is the
+        // normal path here, so no warning. Input identical to
+        // before, so the derived key is unchanged.
         std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "unknown".to_string())
