@@ -316,8 +316,9 @@ server name fetched once at engine start (`get_me` + `list_guilds`).
   generated once on first use and reused afterwards. When the
   keyring is unavailable or a write fails, a blob falls back to a
   key derived from the machine ID + the real OS user id — the real
-  UID from `/proc/self/status` on Unix (the `USER`/`USERNAME` env
-  vars are only a last resort when `/proc` is unreadable); on
+  UID from `/proc/self/status` on Linux and from `getuid()` on
+  macOS (the `USER`/`USERNAME` env vars are only a last resort on
+  Linux when `/proc` is unreadable); on
   Windows the machine ID is a fixed fallback constant (there is no
   `/etc/machine-id`) and the user input is the `USERNAME` and
   `COMPUTERNAME` environment variables, which any process can spoof

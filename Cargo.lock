@@ -2831,6 +2831,7 @@ dependencies = [
  "futures-util",
  "image",
  "keyring",
+ "libc",
  "pbkdf2",
  "rand 0.9.5",
  "rand_chacha",

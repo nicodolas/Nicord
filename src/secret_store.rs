@@ -283,22 +283,38 @@ pub fn load_secret_with(stored: &str, kr: &dyn Keyring) -> Result<String, String
 /// keyring failure can never destroy existing KEK-encrypted blobs.
 /// The whole get-then-maybe-set sequence runs under
 /// `KEK_INIT_MUTEX`, so concurrent callers generate at most one KEK.
+///
+/// Decode a stored KEK from its base64 form (A8-PR9-01): the rule
+/// "a usable KEK is base64 that decodes to exactly 32 bytes" used
+/// to be spelled out in four places (`blob_key_with`,
+/// `blob_key_for_decrypt_with`, `machine_kek_available_with`,
+/// `verify_stored_kek`) and had already drifted in shape between
+/// them. The base64 string is key material too — it decodes
+/// straight to the KEK — so this takes the owned `String` and
+/// wipes it as well (T2-PR9-04, A3-PR9-01), instead of the `&str`
+/// shape the review suggested: a borrowed slice would leave the
+/// caller's `String` to drop unwiped. Returns `None` for
+/// undecodable or wrong-length input.
+fn decode_kek(b64: String) -> Option<Zeroizing<[u8; 32]>> {
+    let b64 = Zeroizing::new(b64);
+    let bytes = B64.decode(b64.trim()).map(Zeroizing::new).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&bytes);
+    Some(key)
+}
+
 fn blob_key_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
     let _init_guard = KEK_INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     match kr.get(ENTRY_MACHINE_KEK) {
         Ok(b64) => {
-            // T2-PR9-04: the decoded bytes ARE the KEK — decode
-            // straight into a zeroizing buffer so no plain `Vec`
-            // copy of the key is dropped unwiped. A3-PR9-01: the
-            // base64 string itself is key material too (it
-            // decodes straight to the KEK), so wrap it as well.
-            let b64 = Zeroizing::new(b64);
-            if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
-                if bytes.len() == 32 {
-                    let mut key = Zeroizing::new([0u8; 32]);
-                    key.copy_from_slice(&bytes);
-                    return key;
-                }
+            // The decoded bytes ARE the KEK (T2-PR9-04, A3-PR9-01,
+            // A8-PR9-01): `decode_kek` decodes into a zeroizing
+            // buffer and wipes the base64 string too.
+            if let Some(key) = decode_kek(b64) {
+                return key;
             }
             // The entry was read successfully but holds garbage:
             // blobs under it are already undecryptable, so
@@ -369,18 +385,13 @@ fn generate_and_store_kek(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
 fn verify_stored_kek(kr: &dyn Keyring, generated: Zeroizing<[u8; 32]>) -> Zeroizing<[u8; 32]> {
     match kr.get(ENTRY_MACHINE_KEK) {
         Ok(b64) => {
-            let b64 = Zeroizing::new(b64);
-            if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
-                if bytes.len() == 32 {
-                    let mut stored = Zeroizing::new([0u8; 32]);
-                    stored.copy_from_slice(&bytes);
-                    if *stored != *generated {
-                        tracing::warn!(
-                            "khóa máy trong khóa hệ thống khác với khóa vừa tạo — có thể một tiến trình Nicord khác đã tạo khóa trước; dùng khóa đang lưu để blob giải mã được"
-                        );
-                    }
-                    return stored;
+            if let Some(stored) = decode_kek(b64) {
+                if *stored != *generated {
+                    tracing::warn!(
+                        "khóa máy trong khóa hệ thống khác với khóa vừa tạo — có thể một tiến trình Nicord khác đã tạo khóa trước; dùng khóa đang lưu để blob giải mã được"
+                    );
                 }
+                return stored;
             }
             tracing::warn!(
                 "không đọc lại được khóa máy vừa lưu (giá trị hỏng) — dùng khóa vừa tạo"
@@ -401,16 +412,11 @@ fn verify_stored_kek(kr: &dyn Keyring, generated: Zeroizing<[u8; 32]>) -> Zeroiz
 fn blob_key_for_decrypt_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
     match kr.get(ENTRY_MACHINE_KEK) {
         Ok(b64) => {
-            // T2-PR9-04: same as `blob_key_with` — the decoded KEK
-            // must never sit in a plain `Vec` that drops unwiped.
-            // A3-PR9-01: wrap the base64 string too, as above.
-            let b64 = Zeroizing::new(b64);
-            if let Ok(bytes) = B64.decode(b64.trim()).map(Zeroizing::new) {
-                if bytes.len() == 32 {
-                    let mut key = Zeroizing::new([0u8; 32]);
-                    key.copy_from_slice(&bytes);
-                    return key;
-                }
+            // Same rule as `blob_key_with` (T2-PR9-04, A3-PR9-01,
+            // A8-PR9-01): decode through the shared helper so the
+            // base64 string and the decoded bytes are both wiped.
+            if let Some(key) = decode_kek(b64) {
+                return key;
             }
             tracing::warn!(
                 "mục khóa máy trong khóa hệ thống bị hỏng — thử giải mã bằng khóa suy ra từ máy"
@@ -453,13 +459,9 @@ pub fn machine_kek_available() -> bool {
 
 pub fn machine_kek_available_with(kr: &dyn Keyring) -> bool {
     match kr.get(ENTRY_MACHINE_KEK) {
-        Ok(b64) => {
-            let b64 = Zeroizing::new(b64);
-            B64.decode(b64.trim())
-                .map(Zeroizing::new)
-                .map(|bytes| bytes.len() == 32)
-                .unwrap_or(false)
-        }
+        // Same rule as the key readers (A8-PR9-01): a usable KEK
+        // is base64 that decodes to exactly 32 bytes.
+        Ok(b64) => decode_kek(b64).is_some(),
         Err(_) => false,
     }
 }

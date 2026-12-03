@@ -38,7 +38,11 @@ use zeroize::Zeroizing;
 /// which any process can spoof. Decryption still tries that old
 /// derivation — see `legacy_machine_key` — so blobs written by
 /// older versions keep decrypting: KEK first, then this key,
-/// then the legacy key (see `decrypt_token`). Do not change the
+/// then the legacy key (see `decrypt_token`). On macOS the input
+/// changed again in this PR (A6-PR9-01: the real UID from
+/// `getuid()` instead of the env vars); macOS blobs written with
+/// the env-based input are exactly the legacy derivation, so they
+/// still decrypt too. Do not change the
 /// inputs of either derivation.
 pub fn machine_key() -> Zeroizing<[u8; 32]> {
     let machine_id = std::fs::read_to_string("/etc/machine-id").unwrap_or_else(|_| {
@@ -69,11 +73,9 @@ pub fn machine_key() -> Zeroizing<[u8; 32]> {
 /// `USER`/`USERNAME` environment variables, which any process can
 /// spoof (B2-D01); the env fallback there only runs when `/proc`
 /// itself is unreadable, and it warns. On macOS there is no
-/// `/proc`, so the env fallback is the normal path, not an anomaly
-/// — it runs silently (T2-PR9-11: the old `#[cfg(unix)]` gate made
-/// the warning fire on every `machine_key()` call on macOS). The
-/// macOS input is unchanged (env `USER`/`USERNAME`), so the
-/// derived key does not change on macOS. On Windows there is no
+/// `/proc`, so the UID comes from `getuid()` instead (A6-PR9-01) —
+/// the env fallback the old code used there was spoofable and ran
+/// silently (T2-PR9-11). On Windows there is no
 /// machine-id file, so the username + computer name stand in
 /// (still weak — the KEK in the OS keyring is the real protection
 /// there).
@@ -98,12 +100,15 @@ fn real_user_id() -> String {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        // T2-PR9-11: no `/proc` on macOS — the env fallback is the
-        // normal path here, so no warning. Input identical to
-        // before, so the derived key is unchanged.
-        std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "unknown".to_string())
+        // A6-PR9-01: the real UID from `getuid()` — on macOS there
+        // is no `/proc`, and the `USER`/`USERNAME` env vars the old
+        // code hashed here are spoofable (B2-D01), so the PR's
+        // "real OS user identity" claim did not hold on macOS. The
+        // derived key changes on macOS vs the env-based input, but
+        // blobs written with it still decrypt: on macOS the old
+        // env-based derivation is byte-identical to
+        // `legacy_machine_key`, which `decrypt_token` still tries.
+        format!("uid:{}", unsafe { libc::getuid() })
     }
     #[cfg(not(unix))]
     {

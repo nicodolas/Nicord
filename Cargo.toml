@@ -54,6 +54,12 @@ keyring = "4.2.0"
 tray-icon = "0.20"
 winreg = "0.55"
 
+# Non-Linux Unix (macOS): the real user id comes from `getuid`
+# (A6-PR9-01) — there is no `/proc` there, and the `USER` /
+# `USERNAME` environment variables are spoofable (B2-D01).
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rand_chacha = "0.9"
 
