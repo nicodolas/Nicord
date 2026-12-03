@@ -9,7 +9,7 @@
 //! screen — each issue points at the screen where it can be fixed.
 
 use crate::destination::{Destination, FailureState};
-use crate::scenario::Scenario;
+use crate::scenario::{ApiCallConfig, NodeKind, Scenario};
 use crate::store::{AppConfig, SendMode};
 
 /// How much the user should care.
@@ -158,6 +158,24 @@ pub fn startup_checks(
                     !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:")
                 })
                 .count()
+            // T2-PR9-06: API URL references in scenario nodes are
+            // machine blobs too (or `kr:` refs) — an enabled
+            // `UtilityCallApi` node whose `url_ref` is a non-`kr:`
+            // blob counts here, just like a destination URL. Only
+            // enabled nodes are counted: a disabled step never
+            // fetches, and its stored reference is inert. The
+            // scenario itself is not filtered: like destinations,
+            // the warning is about how the secret is stored, not
+            // about whether it will be sent.
+            + scenarios
+                .iter()
+                .flat_map(|s| s.nodes.iter())
+                .filter(|n| n.enabled && n.kind == NodeKind::UtilityCallApi)
+                .filter(|n| {
+                    let url_ref = ApiCallConfig::from_node(n).url_ref;
+                    !url_ref.trim().is_empty() && !url_ref.starts_with("kr:")
+                })
+                .count()
     };
     if blob_secrets > 0 {
         issues.push(HealthIssue {
@@ -293,6 +311,57 @@ mod tests {
         // The same setup with keyring references stays quiet.
         d.encrypted_url = "kr:destination:test".to_string();
         let issues = startup_checks(&cfg, &[d], &[], false);
+        assert!(
+            !issues.iter().any(|i| i.message.contains("mã hoá theo máy")),
+            "unexpected blob warning: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn api_url_blob_secrets_warn() {
+        // T2-PR9-06: an enabled `UtilityCallApi` node whose
+        // `url_ref` is a machine blob (not a `kr:` ref) counts as
+        // a fallback-stored secret in the health report.
+        use crate::scenario::{Node, NodeKind};
+        let mut node = Node::new(NodeKind::UtilityCallApi);
+        node.config = serde_json::json!({
+            "url_ref": "AAAA_nonce_and_ciphertext",
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        let mut s = Scenario::new("Kịch bản API");
+        s.nodes.push(node);
+        // `Scenario::new` already ships two default nodes, so the
+        // API node is the last one.
+        let api_idx = s.nodes.len() - 1;
+        let mut cfg = webhook_config();
+        cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
+        let issues = startup_checks(&cfg, &[], &[s.clone()], false);
+        assert!(issues.iter().any(|i| i.severity == Severity::Warning
+            && i.message.contains("mã hoá theo máy")
+            && i.message.contains("không dùng khóa hệ thống")));
+        // A `kr:` url_ref stays quiet.
+        s.nodes[api_idx].config = serde_json::json!({
+            "url_ref": "kr:api-url:test",
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        let issues = startup_checks(&cfg, &[], &[s.clone()], false);
+        assert!(
+            !issues.iter().any(|i| i.message.contains("mã hoá theo máy")),
+            "unexpected blob warning: {issues:?}"
+        );
+        // A disabled node does not count, even with a blob ref.
+        s.nodes[api_idx].enabled = false;
+        s.nodes[api_idx].config = serde_json::json!({
+            "url_ref": "AAAA_nonce_and_ciphertext",
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        let issues = startup_checks(&cfg, &[], &[s], false);
         assert!(
             !issues.iter().any(|i| i.message.contains("mã hoá theo máy")),
             "unexpected blob warning: {issues:?}"
