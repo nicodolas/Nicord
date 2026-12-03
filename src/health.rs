@@ -47,6 +47,56 @@ const MAX_ROWS_PER_KIND: usize = 5;
 /// machine blobs are presumed KEK-backed and are not counted as
 /// unprotected. The order is worst-first (errors, then warnings,
 /// then info).
+///
+/// Count machine-blob secrets stored in Settings-reachable places
+/// (account token, webhook URL, destination URLs): a value counts
+/// when it is non-empty and is not a `kr:` keyring reference
+/// (A3-PR9-05).
+pub fn count_settings_blobs(config: &AppConfig, destinations: &[Destination]) -> usize {
+    (!config.encrypted_token.trim().is_empty() && !config.encrypted_token.starts_with("kr:"))
+        as usize
+        + (!config.encrypted_webhook_url.trim().is_empty()
+            && !config.encrypted_webhook_url.starts_with("kr:")) as usize
+        + destinations
+            .iter()
+            .filter(|d| !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:"))
+            .count()
+}
+
+/// Count machine-blob API URL references in scenario nodes
+/// (A3-PR9-05, T2-PR9-06): an enabled `UtilityCallApi` node whose
+/// `url_ref` is a non-`kr:` blob counts here, just like a
+/// destination URL. Only enabled nodes are counted: a disabled
+/// step never fetches, and its stored reference is inert. The
+/// scenario itself is not filtered: like destinations, the warning
+/// is about how the secret is stored, not about whether it will
+/// be sent.
+pub fn count_scenario_api_blobs(scenarios: &[Scenario]) -> usize {
+    scenarios
+        .iter()
+        .flat_map(|s| s.nodes.iter())
+        .filter(|n| n.enabled && n.kind == NodeKind::UtilityCallApi)
+        .filter(|n| {
+            let url_ref = ApiCallConfig::from_node(n).url_ref;
+            !url_ref.trim().is_empty() && !url_ref.starts_with("kr:")
+        })
+        .count()
+}
+
+/// Whether any machine blob exists at all — the single definition
+/// both `startup_checks` and `refresh_health` use (A3-PR9-05,
+/// A4-PR9-02), so the keyring probe can never disagree with what
+/// the health report counts: an API-only blob used to skip the
+/// probe and be reported as fallback-encrypted even when its KEK
+/// was readable.
+pub fn has_machine_blob(
+    config: &AppConfig,
+    destinations: &[Destination],
+    scenarios: &[Scenario],
+) -> bool {
+    count_settings_blobs(config, destinations) + count_scenario_api_blobs(scenarios) > 0
+}
+
 pub fn startup_checks(
     config: &AppConfig,
     destinations: &[Destination],
@@ -145,45 +195,39 @@ pub fn startup_checks(
     // are always written with the KEK when the keyring is
     // reachable, so the heuristic is right for every blob the
     // current version writes.
-    let blob_secrets = if kek_accessible {
+    //
+    // A4-PR9-01: the two blob kinds get separate issues because
+    // they are fixed in different places — token/webhook/
+    // destination blobs are re-saved in Settings, while a scenario
+    // API URL blob can only be re-saved in the Builder node
+    // editor. One combined Settings-targeted issue used to send
+    // the user to a screen that cannot fix an API-only blob.
+    let settings_blobs = if kek_accessible {
         0
     } else {
-        (!config.encrypted_token.trim().is_empty() && !config.encrypted_token.starts_with("kr:"))
-            as usize
-            + (!config.encrypted_webhook_url.trim().is_empty()
-                && !config.encrypted_webhook_url.starts_with("kr:")) as usize
-            + destinations
-                .iter()
-                .filter(|d| {
-                    !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:")
-                })
-                .count()
-            // T2-PR9-06: API URL references in scenario nodes are
-            // machine blobs too (or `kr:` refs) — an enabled
-            // `UtilityCallApi` node whose `url_ref` is a non-`kr:`
-            // blob counts here, just like a destination URL. Only
-            // enabled nodes are counted: a disabled step never
-            // fetches, and its stored reference is inert. The
-            // scenario itself is not filtered: like destinations,
-            // the warning is about how the secret is stored, not
-            // about whether it will be sent.
-            + scenarios
-                .iter()
-                .flat_map(|s| s.nodes.iter())
-                .filter(|n| n.enabled && n.kind == NodeKind::UtilityCallApi)
-                .filter(|n| {
-                    let url_ref = ApiCallConfig::from_node(n).url_ref;
-                    !url_ref.trim().is_empty() && !url_ref.starts_with("kr:")
-                })
-                .count()
+        count_settings_blobs(config, destinations)
     };
-    if blob_secrets > 0 {
+    let api_blobs = if kek_accessible {
+        0
+    } else {
+        count_scenario_api_blobs(scenarios)
+    };
+    if settings_blobs > 0 {
         issues.push(HealthIssue {
             severity: Severity::Warning,
             message: format!(
-                "Có {blob_secrets} secret đang lưu dạng mã hoá theo máy (không dùng khóa hệ thống) — chỉ chống xem qua loa. Mở khóa hệ thống rồi lưu lại secret để chuyển sang khóa hệ thống."
+                "Có {settings_blobs} secret đang lưu dạng mã hoá theo máy (không dùng khóa hệ thống) — chỉ chống xem qua loa. Mở khóa hệ thống rồi lưu lại secret để chuyển sang khóa hệ thống."
             ),
             target: Some(HealthTarget::Settings),
+        });
+    }
+    if api_blobs > 0 {
+        issues.push(HealthIssue {
+            severity: Severity::Warning,
+            message: format!(
+                "Có {api_blobs} địa chỉ API trong kịch bản đang lưu dạng mã hoá theo máy (không dùng khóa hệ thống) — chỉ chống xem qua loa. Mở màn hình Soạn kịch bản, mở node lấy dữ liệu rồi lưu lại địa chỉ để chuyển sang khóa hệ thống."
+            ),
+            target: Some(HealthTarget::Builder),
         });
     }
 
@@ -366,6 +410,107 @@ mod tests {
             !issues.iter().any(|i| i.message.contains("mã hoá theo máy")),
             "unexpected blob warning: {issues:?}"
         );
+    }
+
+    #[test]
+    fn api_url_blob_warns_target_builder_not_settings() {
+        // A4-PR9-01: an API URL blob can only be re-saved in the
+        // Builder node editor, so its warning must target Builder —
+        // a Settings-targeted issue would send the user to a screen
+        // that cannot fix it.
+        use crate::scenario::{Node, NodeKind};
+        let mut node = Node::new(NodeKind::UtilityCallApi);
+        node.config = serde_json::json!({
+            "url_ref": "AAAA_nonce_and_ciphertext",
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        let mut s = Scenario::new("Kịch bản API");
+        s.nodes.push(node);
+        let mut cfg = webhook_config();
+        cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
+        let issues = startup_checks(&cfg, &[], &[s], false);
+        let blob_issues: Vec<_> = issues
+            .iter()
+            .filter(|i| i.message.contains("mã hoá theo máy"))
+            .collect();
+        assert_eq!(
+            blob_issues.len(),
+            1,
+            "expected one blob warning, got: {issues:?}"
+        );
+        assert_eq!(blob_issues[0].target, Some(HealthTarget::Builder));
+    }
+
+    #[test]
+    fn settings_and_api_blobs_warn_separately() {
+        // A4-PR9-01: when both kinds exist, each gets its own
+        // issue pointing at the screen where it can be fixed.
+        use crate::scenario::{Node, NodeKind};
+        let mut d = Destination::new("Kênh A");
+        d.encrypted_url = "AAAA_nonce_and_ciphertext".to_string();
+        let mut node = Node::new(NodeKind::UtilityCallApi);
+        node.config = serde_json::json!({
+            "url_ref": "AAAA_nonce_and_ciphertext",
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        let mut s = Scenario::new("Kịch bản API");
+        s.nodes.push(node);
+        let mut cfg = webhook_config();
+        cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
+        let issues = startup_checks(&cfg, &[d], &[s], false);
+        let blob_issues: Vec<_> = issues
+            .iter()
+            .filter(|i| i.message.contains("mã hoá theo máy"))
+            .collect();
+        assert_eq!(
+            blob_issues.len(),
+            2,
+            "expected two blob warnings, got: {issues:?}"
+        );
+        assert!(blob_issues
+            .iter()
+            .any(|i| i.target == Some(HealthTarget::Settings)));
+        assert!(blob_issues
+            .iter()
+            .any(|i| i.target == Some(HealthTarget::Builder)));
+    }
+
+    #[test]
+    fn has_machine_blob_covers_scenario_api_blobs() {
+        // A4-PR9-02: the probe decision must see scenario API URL
+        // blobs too — the old `refresh_health` copy only looked at
+        // token/webhook/destinations, so an API-only blob skipped
+        // the keyring probe.
+        use crate::scenario::{Node, NodeKind};
+        let cfg = webhook_config();
+        assert!(!has_machine_blob(&cfg, &[], &[]));
+        let mut node = Node::new(NodeKind::UtilityCallApi);
+        node.config = serde_json::json!({
+            "url_ref": "AAAA_nonce_and_ciphertext",
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        let mut s = Scenario::new("Kịch bản API");
+        s.nodes.push(node);
+        assert!(has_machine_blob(&cfg, &[], &[s.clone()]));
+        // A `kr:` url_ref is not a blob.
+        let api_idx = s.nodes.len() - 1;
+        s.nodes[api_idx].config = serde_json::json!({
+            "url_ref": "kr:api-url:test",
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        assert!(!has_machine_blob(&cfg, &[], &[s]));
+        // A destination blob still counts.
+        let mut d = Destination::new("Kênh A");
+        d.encrypted_url = "AAAA_nonce_and_ciphertext".to_string();
+        assert!(has_machine_blob(&cfg, &[d], &[]));
     }
 
     #[test]
