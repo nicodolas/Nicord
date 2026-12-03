@@ -243,6 +243,20 @@ fn edit_key(destination: Option<&Destination>, channel_id: &str) -> String {
         .unwrap_or_else(|| channel_id.to_string())
 }
 
+/// What one `send_once` call produced, for the run loop to
+/// consume atomically (follow-up/pr01-review, T-PR1-04/T-PR1-08):
+/// the Discord message id, the counter names of the content that
+/// was actually rendered (not every template in the scenario),
+/// and the send-log rows the send produced. The run loop persists
+/// the log rows in the same `record_send_with_logs` transaction, so a
+/// crash cannot leave a "sent" log without its recorded run.
+#[derive(Debug, Clone)]
+pub struct SendOutcome {
+    pub message_id: String,
+    pub counter_names: Vec<String>,
+    pub log_entries: Vec<SendLogEntry>,
+}
+
 /// One target's result inside a broadcast firing (idea #1).
 struct TargetResult {
     /// Display label for error detail ("account" in user-token
@@ -255,7 +269,7 @@ struct TargetResult {
     channel_id: String,
     /// Edit-in-place storage key (idea #2).
     edit_key: String,
-    result: Result<String, String>,
+    result: Result<SendOutcome, String>,
 }
 
 /// Outcome of one broadcast firing: per-target results folded into
@@ -265,6 +279,12 @@ struct TargetResult {
 enum BroadcastOutcome {
     /// At least one target accepted the send.
     Success,
+    /// No target succeeded, but at least one send may already have
+    /// been accepted by Discord (ambiguous failure after the
+    /// request was sent, e.g. timeout/5xx after 3 attempts). The
+    /// run is consumed as uncertain, never retried: a duplicate is
+    /// worse than a skip (follow-up/pr01-review, T-PR1-02).
+    Uncertain(String),
     /// Every attempted target deferred (429 cooldown / min interval).
     Deferred(String),
     /// Every attempted target skipped (cap / quiet window / disabled).
@@ -301,9 +321,12 @@ fn demote_defer_after_partial(ran: usize, e: String) -> String {
 }
 
 /// Fold per-target results into one outcome. Precedence: any
-/// success wins; otherwise a defer wins (a retryable target must
-/// never be consumed as failed); otherwise a hard failure wins
-/// (it must surface and count); skip and invalid consume quietly.
+/// success wins; otherwise an uncertain send wins over a defer (a
+/// possibly-accepted send must never be retried, even to let
+/// another target retry); otherwise a defer wins (a retryable
+/// target must never be consumed as failed); otherwise a hard
+/// failure wins (it must surface and count); skip and invalid
+/// consume quietly.
 /// `results` must be non-empty (the caller skips the firing when
 /// nothing was attempted).
 fn aggregate_broadcast(results: &[TargetResult]) -> BroadcastOutcome {
@@ -317,6 +340,9 @@ fn aggregate_broadcast(results: &[TargetResult]) -> BroadcastOutcome {
             .find(|e| e.starts_with(prefix))
             .cloned()
     };
+    if let Some(e) = first_with("uncertain:") {
+        return BroadcastOutcome::Uncertain(e);
+    }
     if let Some(e) = first_with("defer:") {
         return BroadcastOutcome::Deferred(e);
     }
@@ -453,36 +479,52 @@ impl Engine {
     }
 
     /// Atomically consume a claimed run (PR-01): intent `done` +
-    /// scenario persist + counter increments in one transaction.
-    /// On failure the persist error is recorded (health card) and
-    /// the intent stays `in_flight`, so a restart marks it
-    /// `uncertain` instead of silently re-sending.
-    fn finish_run(&self, scenario: &Scenario, intent_id: &str, counter_names: &[String]) {
-        match self.store.record_send(scenario, intent_id, counter_names) {
-            Ok(()) => self.clear_persist_error(),
-            Err(e) => self.record_persist_error("record send (intent + last-run + counters)", &e),
-        }
-    }
-
-    /// Counter names referenced anywhere in a scenario's sendable
-    /// content (PR-01): advanced once per consumed run by
-    /// `record_send`, not once per destination.
-    fn run_counter_names(scenario: &Scenario) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        let mut push = |text: &str| {
-            for n in crate::scenario::counter_names(text) {
-                if !names.contains(&n) {
-                    names.push(n);
+    /// scenario persist + counter increments + the run's send-log
+    /// rows in one transaction. On failure the persist error is
+    /// recorded (health card) and the intent stays `in_flight`,
+    /// so a restart marks it `uncertain` instead of silently
+    /// re-sending. Retried (follow-up/pr01-review, T-PR1-05):
+    /// a transient SQLite failure must not lose the run's counter
+    /// advances — 3 attempts, 25 ms apart, like `save_run_state`.
+    /// Idempotent: if an earlier attempt already committed, the
+    /// intent is `done` and the retry is a success, not an error
+    /// (see the `changed != 1` check in `record_send_with_logs`, T-PR1-03).
+    fn finish_run(
+        &self,
+        scenario: &Scenario,
+        intent_id: &str,
+        counter_names: &[String],
+        log_entries: &[SendLogEntry],
+    ) {
+        for attempt in 0..3 {
+            match self
+                .store
+                .record_send_with_logs(scenario, intent_id, counter_names, log_entries)
+            {
+                Ok(()) => {
+                    self.clear_persist_error();
+                    return;
+                }
+                Err(e) => {
+                    // An earlier attempt may already have committed
+                    // (then the intent is `done` and re-running the
+                    // UPDATE finds nothing claimable): that is a
+                    // success, not a failure.
+                    if self.store.send_intent_status(intent_id).as_deref() == Some("done") {
+                        self.clear_persist_error();
+                        return;
+                    }
+                    if attempt == 2 {
+                        self.record_persist_error(
+                            "record send (intent + last-run + counters + logs)",
+                            &e,
+                        );
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
                 }
             }
-        };
-        if let Some(msg) = scenario.node_message() {
-            push(&msg);
         }
-        for msg in &scenario.messages {
-            push(msg);
-        }
-        names
     }
 
     /// Write a send-log row, logging failures instead of
@@ -621,17 +663,31 @@ impl Engine {
                 continue;
             }
             let safe_err = crate::store::scrub_secrets(e);
-            let detail: String = safe_err.chars().take(1000).collect();
+            // An ambiguous send is not a failure: the message may
+            // already be out, so it gets an "uncertain" row and no
+            // destination-error escalation (T-PR1-02).
+            let (status, detail) = if let Some(rest) = e.strip_prefix("uncertain:") {
+                (
+                    "uncertain",
+                    format!(
+                        "gửi không rõ kết quả, không gửi lại tự động: {}",
+                        rest.trim()
+                    ),
+                )
+            } else {
+                ("failed", safe_err.chars().take(1000).collect())
+            };
+            let detail: String = detail.chars().take(1000).collect();
             self.write_log(&SendLogEntry {
                 scenario_id: scenario.id.clone(),
                 scenario_name: scenario.name.clone(),
                 channel_id: r.channel_id.clone(),
-                status: "failed".into(),
+                status: status.into(),
                 detail,
                 message_id: String::new(),
                 destination_id: r.destination_id.clone(),
             });
-            if !r.destination_id.is_empty() {
+            if status == "failed" && !r.destination_id.is_empty() {
                 self.escalate_dest_errors(&r.destination_id, &safe_err);
             }
         }
@@ -865,7 +921,7 @@ impl Engine {
         username: &str,
         server_name: &str,
         advance_counters: bool,
-    ) -> Result<String, String> {
+    ) -> Result<SendOutcome, String> {
         if self.emergency_stop.load(Ordering::SeqCst) {
             return Err("dừng khẩn cấp đang bật".into());
         }
@@ -1182,7 +1238,7 @@ impl Engine {
         } else {
             None
         };
-        let result = if let Some(mid) = edit_target {
+        let result: Result<(String, Vec<SendLogEntry>), String> = if let Some(mid) = edit_target {
             match self
                 .edit_message_with_retry(
                     scenario,
@@ -1196,8 +1252,8 @@ impl Engine {
                 )
                 .await
             {
-                Ok(Some(id)) => Ok(id),
-                Ok(None) => {
+                Ok((Some(id), entry)) => Ok((id, entry.into_iter().collect())),
+                Ok((None, _)) => {
                     tracing::info!(
                         "scenario '{}': edited message {mid} is gone — sending a new message",
                         scenario.name
@@ -1212,6 +1268,7 @@ impl Engine {
                         &mut rng,
                     )
                     .await
+                    .map(|(id, entry)| (id, entry.into_iter().collect()))
                 }
                 Err(e) => Err(e),
             }
@@ -1226,17 +1283,26 @@ impl Engine {
                 &mut rng,
             )
             .await
+            .map(|(id, entry)| (id, entry.into_iter().collect()))
         };
         // Counters increment ONLY on a successful send: a failed
         // or deferred run must not advance the series. A failed
         // increment is logged, never fatal — the message went out.
         // PR-01: the scheduled run loop passes `advance_counters =
-        // false` and advances counters inside the `record_send`
+        // false` and advances counters inside the `record_send_with_logs`
         // transaction instead, so a crash cannot increment without
         // persisting `last_run_at` (B1-D12). Manual/test sends keep
         // the old behaviour (`true`). The rotation index is also
         // only recorded on success (same defect).
-        if result.is_ok() {
+        // Follow-up/pr01-review, T-PR1-04/T-PR1-08: the outcome
+        // carries the counter names of the content actually
+        // rendered (`counter_list`, from the selected `raw` —
+        // including a destination default — not every template in
+        // the scenario) and the send-log rows, so the run loop can
+        // persist both atomically with the run consumption.
+        // Manual/test sends have no run-loop transaction: their
+        // log rows are written here, immediately, as before.
+        if let Ok((_, log_entries)) = &result {
             if let Some(idx) = picked_idx {
                 self.last_msg_index
                     .lock()
@@ -1249,13 +1315,23 @@ impl Engine {
                         tracing::warn!("could not increment counter '{name}': {e}");
                     }
                 }
+                for entry in log_entries {
+                    self.write_log(entry);
+                }
             }
         }
-        result
+        result.map(|(message_id, log_entries)| SendOutcome {
+            message_id,
+            counter_names: counter_list,
+            log_entries,
+        })
     }
 
     /// Send one message with the retry policy, then run the post-send
-    /// layers (Auto Delete, Auto Break). Returns the message id.
+    /// layers (Auto Delete, Auto Break). Returns the message id and
+    /// the send-log row the send produced (if any) — the caller
+    /// persists the row: immediately for manual/test sends, inside
+    /// the `record_send_with_logs` transaction for scheduled runs (T-PR1-08).
     // The retry path genuinely needs all seven inputs (scenario,
     // sender, destination, content, embeds, anti-ban, rng); grouping
     // them into a struct would churn every call site for no gain.
@@ -1269,7 +1345,7 @@ impl Engine {
         embeds: &[crate::embed::Embed],
         antiban: &AntiBanConfig,
         rng: &mut StdRng,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<SendLogEntry>), String> {
         // Log channel: the destination's channel in webhook mode (so
         // per-destination stats and filters work), the scenario's
         // channel in user mode.
@@ -1357,7 +1433,10 @@ impl Engine {
                         message_id: sent.id.clone(),
                         destination_id: destination.map(|d| d.id.clone()).unwrap_or_default(),
                     };
-                    self.write_log(&entry);
+                    // T-PR1-08: the row is returned, not written
+                    // here — the caller persists it atomically with
+                    // the run consumption (scheduled runs) or
+                    // immediately (manual/test sends).
                     crate::notify::play(crate::notify::SoundEvent::SendSuccess);
                     // PR-02 (B1-D02): the message is already
                     // accepted by Discord — a post-send failure
@@ -1379,7 +1458,7 @@ impl Engine {
                             "auto-break after successful send was interrupted (message already sent): {e}"
                         );
                     }
-                    return Ok(sent.id);
+                    return Ok((sent.id, Some(entry)));
                 }
                 Err(DiscordError::RateLimited {
                     retry_after_secs,
@@ -1446,11 +1525,19 @@ impl Engine {
                 }
                 Err(DiscordError::Other(m)) => {
                     if attempt >= 3 {
-                        return Err(format!("thất bại sau 3 lần thử: {m}"));
+                        // Follow-up/pr01-review, T-PR1-02: after 3
+                        // attempts the request may already have been
+                        // accepted (timeout/5xx after accept), so
+                        // this is ambiguous, not a proven failure —
+                        // the run loop must consume it as uncertain
+                        // instead of releasing the intent for retry.
+                        return Err(format!("uncertain: thất bại sau 3 lần thử: {m}"));
                     }
                     let backoff = 2u64.pow(attempt) * 2;
                     if self.sleep_interruptible(Duration::from_secs(backoff)).await {
-                        return Err("đã bấm dừng khẩn cấp trong lúc chờ thử lại".into());
+                        // Same ambiguity: an earlier attempt may
+                        // have been accepted before the stop.
+                        return Err("uncertain: đã bấm dừng khẩn cấp trong lúc chờ thử lại".into());
                     }
                 }
             }
@@ -1458,11 +1545,12 @@ impl Engine {
     }
 
     /// Edit one message with the retry policy (idea #2). Returns
-    /// `Ok(Some(id))` when edited, `Ok(None)` when the target is gone
+    /// `Ok((Some(id), entry))` when edited, `Ok((None, None))` when the target is gone
     /// (404 — the caller falls back to a fresh send; the destination
     /// is NOT paused: a deleted message says nothing about the
-    /// webhook), `Err` on other failures. Mirrors
-    /// `send_message_with_retry` except: no auto-delete (deleting
+    /// webhook), `Err` on other failures. The log row is returned
+    /// like in `send_message_with_retry` (T-PR1-08), not written
+    /// here. Mirrors `send_message_with_retry` except: no auto-delete (deleting
     /// the living message would defeat edit mode), no destination
     /// pause on 404, and the log status is "edited" (counted as a
     /// delivery by the cap queries). Keep the two in sync.
@@ -1477,7 +1565,7 @@ impl Engine {
         embeds: &[crate::embed::Embed],
         antiban: &AntiBanConfig,
         rng: &mut StdRng,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, Option<SendLogEntry>), String> {
         let log_channel = destination
             .map(|d| d.channel_id.clone())
             .filter(|c| !c.is_empty())
@@ -1518,7 +1606,6 @@ impl Engine {
                         message_id: id.clone(),
                         destination_id: destination.map(|d| d.id.clone()).unwrap_or_default(),
                     };
-                    self.write_log(&entry);
                     crate::notify::play(crate::notify::SoundEvent::SendSuccess);
                     // PR-02 (B1-D02): the edit already landed —
                     // an interrupted auto-break must not turn it
@@ -1528,7 +1615,7 @@ impl Engine {
                             "auto-break after successful edit was interrupted (edit already applied): {e}"
                         );
                     }
-                    return Ok(Some(id));
+                    return Ok((Some(id), Some(entry)));
                 }
                 Err(DiscordError::RateLimited {
                     retry_after_secs,
@@ -1575,7 +1662,7 @@ impl Engine {
                     // The message is gone (deleted in Discord). Not
                     // a destination failure: fall back to a fresh
                     // send, decided by the caller.
-                    return Ok(None);
+                    return Ok((None, None));
                 }
                 Err(DiscordError::Other(m)) => {
                     if attempt >= 3 {
@@ -1713,8 +1800,9 @@ impl Engine {
         username: &str,
         server_name: &str,
         antiban: &AntiBanConfig,
-    ) -> Result<String, String> {
+    ) -> Result<SendOutcome, String> {
         let mut last_ok = String::new();
+        let mut log_entries: Vec<SendLogEntry> = Vec::new();
         let mut ran = 0usize;
         for node in cmd_nodes {
             let cfg = CommandConfig::from_node(node);
@@ -1722,8 +1810,9 @@ impl Engine {
                 .send_command(scenario, &cfg, sender, username, server_name, antiban)
                 .await
             {
-                Ok(summary) => {
-                    last_ok = summary;
+                Ok(outcome) => {
+                    last_ok = outcome.message_id;
+                    log_entries.extend(outcome.log_entries);
                     ran += 1;
                 }
                 Err(e) => {
@@ -1731,7 +1820,14 @@ impl Engine {
                 }
             }
         }
-        Ok(last_ok)
+        Ok(SendOutcome {
+            message_id: last_ok,
+            // Commands do not render template counters (prefix
+            // commands render with an empty counter map), so a
+            // command firing advances no counters (T-PR1-04).
+            counter_names: Vec::new(),
+            log_entries,
+        })
     }
 
     /// Execute one `ActionSendCommand` node (one config).
@@ -1748,7 +1844,7 @@ impl Engine {
         username: &str,
         server_name: &str,
         antiban: &AntiBanConfig,
-    ) -> Result<String, String> {
+    ) -> Result<SendOutcome, String> {
         // Defensive: send_once already rejects commands in webhook mode.
         let MessageSender::User(client) = sender else {
             return Err("chế độ Webhook không gửi được lệnh".into());
@@ -1759,7 +1855,12 @@ impl Engine {
             .map_err(|e| format!("lệnh không hợp lệ: {e}"))?;
         let mut rng = StdRng::from_os_rng();
         if cfg.is_slash() {
-            return self.send_slash(scenario, cfg, sender, antiban).await;
+            let (summary, entry) = self.send_slash(scenario, cfg, sender, antiban).await?;
+            return Ok(SendOutcome {
+                message_id: summary,
+                counter_names: Vec::new(),
+                log_entries: entry.into_iter().collect(),
+            });
         }
         let mut vars: HashMap<String, String> = scenario
             .variables
@@ -1808,8 +1909,14 @@ impl Engine {
             }
         }
         // Prefix commands are user-mode only: no destination, no embed.
-        self.send_message_with_retry(scenario, sender, None, &clean, &[], antiban, &mut rng)
-            .await
+        let (message_id, entry) = self
+            .send_message_with_retry(scenario, sender, None, &clean, &[], antiban, &mut rng)
+            .await?;
+        Ok(SendOutcome {
+            message_id,
+            counter_names: Vec::new(),
+            log_entries: entry.into_iter().collect(),
+        })
     }
 
     /// Invoke a slash command (`POST /interactions`).
@@ -1823,7 +1930,7 @@ impl Engine {
         cfg: &CommandConfig,
         sender: &MessageSender,
         antiban: &AntiBanConfig,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<SendLogEntry>), String> {
         // Defensive: send_once already rejects commands in webhook mode.
         let MessageSender::User(client) = sender else {
             return Err("chế độ Webhook không gửi được lệnh".into());
@@ -1930,7 +2037,7 @@ impl Engine {
             match client.invoke_interaction(payload.clone()).await {
                 Ok(()) => {
                     *self.sent_today.lock().await += 1;
-                    self.write_log(&SendLogEntry {
+                    let entry = SendLogEntry {
                         scenario_id: scenario.id.clone(),
                         scenario_name: scenario.name.clone(),
                         channel_id: scenario.channel_id.clone(),
@@ -1938,7 +2045,7 @@ impl Engine {
                         detail: format!("lệnh slash /{}", cfg.name.trim()),
                         message_id: String::new(),
                         destination_id: String::new(),
-                    });
+                    };
                     // PR-02 (B1-D02): the slash command already
                     // landed — an interrupted auto-break must not
                     // turn it into a failure.
@@ -1947,7 +2054,7 @@ impl Engine {
                             "auto-break after successful slash command was interrupted (command already sent): {e}"
                         );
                     }
-                    return Ok(format!("lệnh slash /{}", cfg.name.trim()));
+                    return Ok((format!("lệnh slash /{}", cfg.name.trim()), Some(entry)));
                 }
                 Err(DiscordError::RateLimited {
                     retry_after_secs,
@@ -2052,6 +2159,18 @@ impl Engine {
             ),
             Err(e) => tracing::error!("could not mark stale send intents uncertain: {e}"),
         }
+        // Follow-up/pr01-review, T-PR1-09: terminal intents older
+        // than 30 days (and safely behind each scenario's last
+        // run) are pruned once per engine start, so the table does
+        // not grow forever. Best-effort — a failure must never
+        // block the loop; the Settings manual prune stays available.
+        match self.store.prune_send_intents(30) {
+            Ok(n) if n > 0 => {
+                tracing::info!("pruned {n} old terminal send intent(s) at engine start");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("startup send-intent prune failed: {e}"),
+        }
         // Authoritative last-run state: scenario id -> (normalized
         // schedule, last scheduled time that fired). Persisted to
         // SQLite on every fire, so a restart resumes exactly where it
@@ -2088,6 +2207,17 @@ impl Engine {
                     entry.0 = sched;
                     entry.1 = None;
                     scenario.last_run_at = None;
+                    // Follow-up/pr01-review, T-PR1-07: the old
+                    // schedule's `done` intents must not swallow a
+                    // run under the new schedule — the intent id is
+                    // (scenario, due), so a re-created due timestamp
+                    // would otherwise claim-fail and be skipped.
+                    if let Err(e) = self.store.delete_send_intents_for_scenario(&scenario.id) {
+                        tracing::warn!(
+                            "could not clear send intents after schedule change for {}: {e}",
+                            scenario.name
+                        );
+                    }
                     self.save_run_state(&scenario, "save scenario after schedule change");
                 }
                 let last_run = entry.1;
@@ -2135,7 +2265,7 @@ impl Engine {
                             .unwrap_or_else(|| "unknown".to_string());
                         if status == "done" {
                             // Already consumed (e.g. crash between
-                            // record_send and the in-memory update):
+                            // record_send_with_logs and the in-memory update):
                             // advance past it without sending again.
                             tracing::info!(
                                 "scenario {} run at {due_utc} already recorded done — skipping re-send",
@@ -2143,9 +2273,31 @@ impl Engine {
                             );
                             entry.1 = Some(due_utc);
                             scenario.last_run_at = Some(due_utc);
+                            // Follow-up/pr01-review, T-PR1-10: a
+                            // recovered `Once` is done — disable it
+                            // like the Success/Skipped/Invalid
+                            // branches do, or the UI keeps showing
+                            // it as active.
+                            if matches!(schedule, Schedule::Once { .. }) {
+                                scenario.enabled = false;
+                            }
                             self.save_run_state(
                                 &scenario,
                                 "save scenario last-run after done intent",
+                            );
+                        } else if status == "in_flight" {
+                            // Follow-up/pr01-review, T-PR1-06: an
+                            // `in_flight` row seen mid-loop can only
+                            // be this process's own — the stale
+                            // ones were converted to `uncertain` at
+                            // loop start, so this one is a claim
+                            // whose release failed on an earlier
+                            // tick. Do NOT consume it: skip this
+                            // tick and let the next tick retry the
+                            // claim/release instead.
+                            tracing::warn!(
+                                "scenario {} run at {due_utc} is still in_flight from this process (release may have failed) — NOT consuming; will retry next tick",
+                                scenario.name
                             );
                         } else {
                             // `uncertain` (previous process died
@@ -2161,6 +2313,11 @@ impl Engine {
                             );
                             entry.1 = Some(due_utc);
                             scenario.last_run_at = Some(due_utc);
+                            // T-PR1-10: same `Once` disable as the
+                            // done branch above.
+                            if matches!(schedule, Schedule::Once { .. }) {
+                                scenario.enabled = false;
+                            }
                             self.save_run_state(
                                 &scenario,
                                 "save scenario last-run after uncertain run",
@@ -2240,7 +2397,7 @@ impl Engine {
                             &username,
                             &server_name,
                             // PR-01: counters advance inside the
-                            // `record_send` transaction (finish_run),
+                            // `record_send_with_logs` transaction (finish_run),
                             // not per-target inside send_once.
                             false,
                         )
@@ -2287,11 +2444,11 @@ impl Engine {
                         // next time, honestly.
                         if scenario.edit_last_message {
                             for r in &results {
-                                if let Ok(id) = &r.result {
-                                    if !id.is_empty() {
+                                if let Ok(outcome) = &r.result {
+                                    if !outcome.message_id.is_empty() {
                                         scenario
                                             .last_message_ids
-                                            .insert(r.edit_key.clone(), id.clone());
+                                            .insert(r.edit_key.clone(), outcome.message_id.clone());
                                     }
                                 }
                             }
@@ -2300,7 +2457,24 @@ impl Engine {
                         // intent `done` + scenario persist +
                         // counter increments in one transaction, so
                         // a crash here cannot re-fire the send.
-                        self.finish_run(&scenario, &intent_id, &Self::run_counter_names(&scenario));
+                        // Follow-up/pr01-review, T-PR1-04/T-PR1-08:
+                        // counters come from the content actually
+                        // rendered on each target (union across the
+                        // broadcast), and the send-log rows ride the
+                        // same transaction.
+                        let mut counter_names: Vec<String> = Vec::new();
+                        let mut log_entries: Vec<SendLogEntry> = Vec::new();
+                        for r in &results {
+                            if let Ok(outcome) = &r.result {
+                                for n in &outcome.counter_names {
+                                    if !counter_names.contains(n) {
+                                        counter_names.push(n.clone());
+                                    }
+                                }
+                                log_entries.extend(outcome.log_entries.iter().cloned());
+                            }
+                        }
+                        self.finish_run(&scenario, &intent_id, &counter_names, &log_entries);
                         // Partial failure: other targets succeeded, so
                         // the run is consumed and the engine error
                         // streak resets — but each failed target still
@@ -2313,6 +2487,51 @@ impl Engine {
                         if any_webhook && self.sleep_interruptible(Duration::from_secs(1)).await {
                             break;
                         }
+                    }
+                    BroadcastOutcome::Uncertain(e) => {
+                        // Follow-up/pr01-review, T-PR1-02: at least
+                        // one target's send may already have been
+                        // accepted by Discord — consume the run
+                        // instead of releasing the intent for a
+                        // retry that could duplicate it. The intent
+                        // is marked `uncertain` (not `done`: the
+                        // send is unconfirmed, and the log row says
+                        // so), the scenario anchor advances, and a
+                        // `Once` is disabled like any consumed run.
+                        // Not counted toward the error pause: the run
+                        // was deliberately consumed, not failed.
+                        let safe_err = crate::store::scrub_secrets(&e);
+                        tracing::warn!(
+                            "scenario {} send outcome uncertain — NOT retrying (possible duplicate): {safe_err}",
+                            scenario.name
+                        );
+                        let due_utc = due.with_timezone(&Utc);
+                        entry.1 = Some(due_utc);
+                        scenario.last_run_at = Some(due_utc);
+                        if matches!(schedule, Schedule::Once { .. }) {
+                            scenario.enabled = false;
+                        }
+                        if let Err(err) = self.store.mark_send_intent_uncertain(&intent_id) {
+                            tracing::warn!(
+                                "could not mark send intent {intent_id} uncertain: {err}"
+                            );
+                        }
+                        self.save_run_state(
+                            &scenario,
+                            "save scenario last-run after uncertain send",
+                        );
+                        self.write_log(&SendLogEntry {
+                            scenario_id: scenario.id.clone(),
+                            scenario_name: scenario.name.clone(),
+                            channel_id: scenario.channel_id.clone(),
+                            status: "uncertain".into(),
+                            detail: format!(
+                                "gửi không rõ kết quả, không gửi lại tự động: {}",
+                                safe_err.chars().take(1000).collect::<String>()
+                            ),
+                            message_id: String::new(),
+                            destination_id: String::new(),
+                        });
                     }
                     BroadcastOutcome::Deferred(e) => {
                         // Short wait (interval / 429 cooldown / global
@@ -2339,7 +2558,7 @@ impl Engine {
                         // PR-01: no message was sent, so the run is
                         // consumed without counters — still via the
                         // intent transaction, so the intent is done.
-                        self.finish_run(&scenario, &intent_id, &[]);
+                        self.finish_run(&scenario, &intent_id, &[], &[]);
                     }
                     BroadcastOutcome::Invalid(e) => {
                         // A broken scenario is not a broken
@@ -2359,7 +2578,7 @@ impl Engine {
                             scenario.enabled = false;
                         }
                         // PR-01: same as Skipped — consumed, no send.
-                        self.finish_run(&scenario, &intent_id, &[]);
+                        self.finish_run(&scenario, &intent_id, &[], &[]);
                     }
                     BroadcastOutcome::Failed(e) => {
                         // Defense in depth: error strings must never
@@ -2428,7 +2647,7 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    fn target(label: &str, result: Result<String, String>) -> TargetResult {
+    fn target(label: &str, result: Result<SendOutcome, String>) -> TargetResult {
         TargetResult {
             label: label.to_string(),
             destination_id: format!("dest-{label}"),
@@ -2438,11 +2657,19 @@ mod tests {
         }
     }
 
+    fn ok_outcome(id: &str) -> SendOutcome {
+        SendOutcome {
+            message_id: id.to_string(),
+            counter_names: Vec::new(),
+            log_entries: Vec::new(),
+        }
+    }
+
     #[test]
     fn broadcast_aggregation_folds_per_target_results() {
         // Any success wins, even with failures alongside.
         let mixed = vec![
-            target("a", Ok("111".to_string())),
+            target("a", Ok(ok_outcome("111"))),
             target("b", Err("network error".to_string())),
             target("c", Err("skip: quiet window".to_string())),
         ];
@@ -2474,6 +2701,7 @@ mod tests {
                 "expected Failed, got {}",
                 match other {
                     BroadcastOutcome::Success => "Success",
+                    BroadcastOutcome::Uncertain(_) => "Uncertain",
                     BroadcastOutcome::Deferred(_) => "Deferred",
                     BroadcastOutcome::Skipped(_) => "Skipped",
                     BroadcastOutcome::Invalid(_) => "Invalid",
@@ -2494,7 +2722,7 @@ mod tests {
         ));
         // Single-target behaviour is unchanged: Ok -> Success,
         // hard Err -> Failed naming the target.
-        let single_ok = vec![target("a", Ok("1".to_string()))];
+        let single_ok = vec![target("a", Ok(ok_outcome("1")))];
         assert!(matches!(
             aggregate_broadcast(&single_ok),
             BroadcastOutcome::Success
@@ -2504,6 +2732,26 @@ mod tests {
             BroadcastOutcome::Failed(detail) => assert!(detail.contains("a: boom")),
             _ => panic!("expected Failed"),
         }
+        // Follow-up/pr01-review, T-PR1-02: an ambiguous send is
+        // consumed as Uncertain, never retried — and it beats a
+        // defer, so a possibly-accepted send is not re-fired just
+        // because another target wants to retry.
+        let uncertain = vec![target(
+            "a",
+            Err("uncertain: timeout after accept".to_string()),
+        )];
+        assert!(matches!(
+            aggregate_broadcast(&uncertain),
+            BroadcastOutcome::Uncertain(_)
+        ));
+        let uncertain_vs_defer = vec![
+            target("a", Err("uncertain: timeout after accept".to_string())),
+            target("b", Err("defer: cooling down".to_string())),
+        ];
+        assert!(matches!(
+            aggregate_broadcast(&uncertain_vs_defer),
+            BroadcastOutcome::Uncertain(_)
+        ));
     }
 
     #[test]

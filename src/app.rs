@@ -976,7 +976,7 @@ impl NicordApp {
                     &server_name,
                     true,
                 )) {
-                    Ok(id) => sent_ids.push(id),
+                    Ok(outcome) => sent_ids.push(outcome.message_id),
                     Err(e) => failures.push(format!(
                         "{}: {e}",
                         destination
@@ -1384,7 +1384,7 @@ impl NicordApp {
             ));
             if let Ok(mut s) = status.lock() {
                 *s = match result {
-                    Ok(id) => format!("Lệnh {name} đã gửi! ({id})"),
+                    Ok(outcome) => format!("Lệnh {name} đã gửi! ({})", outcome.message_id),
                     Err(e) => format!("Test lệnh thất bại: {e}"),
                 };
             }
@@ -3438,6 +3438,11 @@ impl NicordApp {
             if let Some(i) = to_toggle {
                 let is_webhook = self.config.send_mode == SendMode::Webhook;
                 let mut msg: Option<String> = None;
+                // Follow-up/pr01-review, T-PR1-07: a re-enabled
+                // `Once` must fire again — its old `done` intents
+                // are cleared below, or the re-created due would
+                // claim-fail and be silently skipped.
+                let mut reenabled_once: Option<String> = None;
                 if let Ok(mut list) = self.scenarios.lock() {
                     let was_enabled = list.get(i).map(|s| s.enabled).unwrap_or(false);
                     if was_enabled {
@@ -3448,9 +3453,22 @@ impl NicordApp {
                         // Same validation as before, now shared with
                         // bulk enable (see `try_enable_scenario`).
                         msg = try_enable_scenario(&mut list, i, is_webhook);
+                        if msg.is_none() {
+                            reenabled_once = list
+                                .get(i)
+                                .filter(|s| matches!(s.schedule, Some(Schedule::Once { .. })))
+                                .map(|s| s.id.clone());
+                        }
                     }
                 }
                 self.save_scenarios();
+                if let Some(id) = reenabled_once {
+                    if let Err(e) = self.store.delete_send_intents_for_scenario(&id) {
+                        tracing::warn!(
+                            "could not clear send intents after re-enabling Once scenario {id}: {e}"
+                        );
+                    }
+                }
                 if let Some(m) = msg {
                     self.set_status(&m);
                 }
@@ -3463,13 +3481,23 @@ impl NicordApp {
                 let mut enabled = 0usize;
                 let mut failed = 0usize;
                 let mut first_err: Option<String> = None;
+                // Follow-up/pr01-review, T-PR1-07: re-enabled
+                // `Once` scenarios (see the single-toggle path).
+                let mut reenabled_once: Vec<String> = Vec::new();
                 if let Ok(mut list) = self.scenarios.lock() {
                     for &i in &visible {
                         if list.get(i).map(|s| s.enabled).unwrap_or(true) {
                             continue;
                         }
                         match try_enable_scenario(&mut list, i, is_webhook) {
-                            None => enabled += 1,
+                            None => {
+                                enabled += 1;
+                                if let Some(s) = list.get(i) {
+                                    if matches!(s.schedule, Some(Schedule::Once { .. })) {
+                                        reenabled_once.push(s.id.clone());
+                                    }
+                                }
+                            }
                             Some(e) => {
                                 failed += 1;
                                 if first_err.is_none() {
@@ -3480,6 +3508,13 @@ impl NicordApp {
                     }
                 }
                 self.save_scenarios();
+                for id in reenabled_once {
+                    if let Err(e) = self.store.delete_send_intents_for_scenario(&id) {
+                        tracing::warn!(
+                            "could not clear send intents after re-enabling Once scenario {id}: {e}"
+                        );
+                    }
+                }
                 if failed == 0 {
                     self.set_status(&format!("Đã bật {enabled} kịch bản."));
                 } else if let Some(e) = first_err {
@@ -6324,8 +6359,12 @@ impl NicordApp {
             }
             if let Ok(mut s) = status.lock() {
                 *s = match result {
-                    Ok(id) if id.is_empty() => "Đã gửi thử! (webhook, không trả về id)".to_string(),
-                    Ok(id) => format!("Đã gửi thử! id tin nhắn {id}"),
+                    Ok(outcome) if outcome.message_id.is_empty() => {
+                        "Đã gửi thử! (webhook, không trả về id)".to_string()
+                    }
+                    Ok(outcome) => {
+                        format!("Đã gửi thử! id tin nhắn {}", outcome.message_id)
+                    }
                     Err(e) => format!("Gửi thử thất bại: {e}"),
                 };
             }

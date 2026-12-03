@@ -728,6 +728,44 @@ impl Store {
         Ok(())
     }
 
+    /// Mark an `in_flight` intent `uncertain` without deleting it
+    /// (follow-up/pr01-review, T-PR1-02): the run's send may
+    /// already have been accepted by Discord, so the run is
+    /// consumed, never retried. No-op when the intent is not
+    /// `in_flight` (already `done` / `uncertain` / released).
+    pub fn mark_send_intent_uncertain(&self, id: &str) -> Result<(), String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        self.db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .execute(
+                "UPDATE send_intents SET status = 'uncertain', updated_at = ?2
+                 WHERE id = ?1 AND status = 'in_flight'",
+                params![id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Delete every intent of one scenario (follow-up/pr01-review,
+    /// T-PR1-07): when the scenario's schedule changes, or a fired
+    /// `Once` is re-enabled, its old `done` intents must not
+    /// swallow the new run — the intent id is (scenario, due),
+    /// so a re-created due timestamp would otherwise claim-fail
+    /// and be silently skipped. Returns how many rows were deleted.
+    pub fn delete_send_intents_for_scenario(&self, scenario_id: &str) -> Result<u64, String> {
+        let deleted = self
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .execute(
+                "DELETE FROM send_intents WHERE scenario_id = ?1",
+                params![scenario_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(deleted as u64)
+    }
+
     /// Intents left `in_flight` by a previous process (crash/kill
     /// mid-send) become `uncertain` at engine start. They are
     /// never auto-refired: the message may already have been
@@ -750,34 +788,56 @@ impl Store {
 
     /// Atomically consume a scheduled run (PR-01 / B1-D01, B2-D07,
     /// B1-D12): mark the intent `done`, persist the scenario
-    /// (with its new `last_run_at`), and advance every template
-    /// counter used by the run — all in ONE transaction. Either
-    /// all three land, or none do, so a crash cannot leave a sent
-    /// message unrecorded or a counter advanced without its send.
-    /// Counters advance once per consumed run, not once per
-    /// destination: a broadcast to N destinations is one run.
-    pub fn record_send(
+    /// (with its new `last_run_at`), advance every template
+    /// counter used by the run, and insert the run's send-log
+    /// rows — all in ONE transaction. Either all of them land,
+    /// or none do, so a crash cannot leave a sent message
+    /// unrecorded, a counter advanced without its send, or a
+    /// "sent" log without its recorded run (follow-up/pr01-review,
+    /// T-PR1-08: the log used to be written by the send path in a
+    /// separate DB write before `record_send_with_logs` ran). Counters
+    /// advance once per consumed run, not once per destination:
+    /// a broadcast to N destinations is one run. If a log insert
+    /// fails, the whole transaction rolls back and the run is
+    /// retried instead of consumed inconsistently.
+    /// `logs` is empty for runs that sent nothing (skip/invalid).
+    pub fn record_send_with_logs(
         &self,
         scenario: &Scenario,
         intent_id: &str,
         counter_names: &[String],
+        logs: &[SendLogEntry],
     ) -> Result<(), String> {
         let json = serde_json::to_string(scenario).map_err(|e| e.to_string())?;
         let now = chrono::Utc::now().to_rfc3339();
         let mut db = self.db.lock().map_err(|e| e.to_string())?;
         let tx = db.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE send_intents SET status = 'done', updated_at = ?2
-             WHERE id = ?1 AND status IN ('in_flight', 'uncertain')",
-            params![intent_id, now],
-        )
-        .map_err(|e| e.to_string())?;
+        // Follow-up/pr01-review, T-PR1-03 (cubic suggestion S-01):
+        // refuse an intent that is not claimable instead of
+        // silently persisting a completion that consumed nothing.
+        // `changed == 0` means the intent is already `done` or
+        // does not exist; the transaction is dropped uncommitted,
+        // so nothing is half-written. Callers that retry must
+        // treat "already done" as success (see `finish_run`).
+        let changed = tx
+            .execute(
+                "UPDATE send_intents SET status = 'done', updated_at = ?2
+                 WHERE id = ?1 AND status IN ('in_flight', 'uncertain')",
+                params![intent_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err(format!("send intent {intent_id} is not claimable"));
+        }
         tx.execute(
             "INSERT INTO scenarios (id, json, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
             params![scenario.id, json, now],
         )
         .map_err(|e| e.to_string())?;
+        for entry in logs {
+            Self::insert_log_row(&tx, entry, &now)?;
+        }
         for name in counter_names {
             let key = Self::counter_key(name);
             let current: Option<String> = tx
@@ -799,6 +859,27 @@ impl Store {
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// One `send_logs` row on an open connection (shared by
+    /// `log_send` and the `record_send_with_logs` transaction).
+    fn insert_log_row(conn: &Connection, entry: &SendLogEntry, now: &str) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO send_logs (scenario_id, scenario_name, channel_id, status, detail, message_id, destination_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                entry.scenario_id,
+                entry.scenario_name,
+                entry.channel_id,
+                entry.status,
+                entry.detail,
+                entry.message_id,
+                entry.destination_id,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -906,6 +987,12 @@ impl Store {
         tx.execute("DELETE FROM scenarios", [])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM templates", [])
+            .map_err(|e| e.to_string())?;
+        // Follow-up/pr01-review, T-PR1-01: an import replaces
+        // everything, so stale intents must go too — otherwise an
+        // imported scenario id reuses a `done`/`uncertain` intent
+        // for the same due time and the new run is silently skipped.
+        tx.execute("DELETE FROM send_intents", [])
             .map_err(|e| e.to_string())?;
         let now = chrono::Utc::now().to_rfc3339();
         for d in destinations {
@@ -1145,25 +1232,8 @@ impl Store {
 
     pub fn log_send(&self, entry: &SendLogEntry) -> Result<(), String> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.db
-            .lock()
-            .map_err(|e| e.to_string())?
-            .execute(
-                "INSERT INTO send_logs (scenario_id, scenario_name, channel_id, status, detail, message_id, destination_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    entry.scenario_id,
-                    entry.scenario_name,
-                    entry.channel_id,
-                    entry.status,
-                    entry.detail,
-                    entry.message_id,
-                    entry.destination_id,
-                    now
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        Self::insert_log_row(&conn, entry, &now)
     }
 
     /// Recent logs with combined filters (QoL): a case-insensitive
@@ -1268,6 +1338,46 @@ impl Store {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let deleted = db
             .execute("DELETE FROM send_logs WHERE created_at < ?1", [&cutoff])
+            .map_err(|e| e.to_string())?;
+        Ok(deleted as u64)
+    }
+
+    /// Delete terminal (`done`/`uncertain`) send intents older
+    /// than `days` days (follow-up/pr01-review, T-PR1-09).
+    /// Completed intents were never deleted, so the table grew
+    /// with every scheduled run. Only intents whose due is
+    /// strictly behind the scenario's persisted `last_run_at`
+    /// are pruned — the most recent consumed run's intent stays,
+    /// so a crash between `record_send_with_logs` and the in-memory update
+    /// still resolves as "already done" instead of re-firing.
+    /// Intents of a scenario that no longer exists are pruned
+    /// (nothing can re-fire them); intents of a scenario with no
+    /// `last_run_at` are kept. `days == 0` deletes nothing.
+    /// Returns the number of rows deleted. Follows the
+    /// `prune_logs` retention convention: rows dated on the
+    /// cutoff day are kept.
+    pub fn prune_send_intents(&self, days: u32) -> Result<u64, String> {
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = (chrono::Utc::now().date_naive() - chrono::Duration::days(i64::from(days)))
+            .format("%Y-%m-%d")
+            .to_string();
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let deleted = db
+            .execute(
+                "DELETE FROM send_intents
+                 WHERE status IN ('done', 'uncertain')
+                   AND updated_at < ?1
+                   AND (
+                     NOT EXISTS (SELECT 1 FROM scenarios WHERE id = send_intents.scenario_id)
+                     OR unixepoch(due) < unixepoch((
+                       SELECT json_extract(json, '$.last_run_at')
+                       FROM scenarios WHERE id = send_intents.scenario_id
+                     ))
+                   )",
+                [&cutoff],
+            )
             .map_err(|e| e.to_string())?;
         Ok(deleted as u64)
     }
@@ -1756,11 +1866,13 @@ mod tests {
         // becomes uncertain and is never auto-refired.
         assert_eq!(store.mark_stale_send_intents_uncertain().unwrap(), 1);
         assert_eq!(store.send_intent_status(id).as_deref(), Some("uncertain"));
-        // record_send completes the intent + scenario + counters.
+        // record_send_with_logs completes the intent + scenario + counters + logs.
         let mut scenario = Scenario::new("test");
         scenario.id = "scen-1".to_string();
         let counters = vec!["day".to_string()];
-        store.record_send(&scenario, id, &counters).unwrap();
+        store
+            .record_send_with_logs(&scenario, id, &counters, &[])
+            .unwrap();
         assert_eq!(store.send_intent_status(id).as_deref(), Some("done"));
         assert_eq!(store.get_counter("day"), 2);
         assert_eq!(store.load_scenarios().unwrap().len(), 1);
@@ -1768,6 +1880,192 @@ mod tests {
         assert!(!store
             .claim_send_intent(id, "scen-1", due, "nonce-4")
             .unwrap());
+        // Follow-up/pr01-review, T-PR1-03 (S-01): completing an
+        // already-done intent is an error, not a silent overwrite.
+        let err = store
+            .record_send_with_logs(&scenario, id, &[], &[])
+            .unwrap_err();
+        assert!(err.contains("is not claimable"), "{err}");
+        // ... and the first completion is untouched.
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("done"));
+        assert_eq!(store.get_counter("day"), 2);
+    }
+
+    #[test]
+    fn record_send_failure_rolls_back_everything() {
+        // Follow-up/pr01-review, T-PR1-11: a failure mid-transaction
+        // must leave the intent `in_flight`, the scenario
+        // unpersisted and the counter untouched — the old test only
+        // asserted final values, so a change to independent writes
+        // would have passed it.
+        let store = Store::open_memory().unwrap();
+        let due = "2026-12-02T00:00:00+00:00";
+        let id = "scen-1@2026-12-02T00:00:00+00:00";
+        assert!(store
+            .claim_send_intent(id, "scen-1", due, "nonce-1")
+            .unwrap());
+        // Fail the counter write (the last step of the transaction):
+        // a trigger on `meta` that aborts every counter insert.
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_counter_insert BEFORE INSERT ON meta
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let mut scenario = Scenario::new("test");
+        scenario.id = "scen-1".to_string();
+        let err = store
+            .record_send_with_logs(&scenario, id, &["day".to_string()], &[])
+            .unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("in_flight"));
+        assert_eq!(store.load_scenarios().unwrap().len(), 0);
+        assert_eq!(store.get_counter("day"), 1);
+    }
+
+    #[test]
+    fn replace_all_clears_send_intents() {
+        // Follow-up/pr01-review, T-PR1-01: an import replaces
+        // everything, so a stale `done` intent must not swallow
+        // the newly imported run for the same due time.
+        let store = Store::open_memory().unwrap();
+        let due = "2026-12-02T00:00:00+00:00";
+        let id = "scen-1@2026-12-02T00:00:00+00:00";
+        assert!(store
+            .claim_send_intent(id, "scen-1", due, "nonce-1")
+            .unwrap());
+        let mut scenario = Scenario::new("test");
+        scenario.id = "scen-1".to_string();
+        store
+            .record_send_with_logs(&scenario, id, &[], &[])
+            .unwrap();
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("done"));
+        store.replace_all(&[], &[scenario], &[]).unwrap();
+        assert!(store.send_intent_status(id).is_none());
+        // The imported run can be claimed fresh.
+        assert!(store
+            .claim_send_intent(id, "scen-1", due, "nonce-2")
+            .unwrap());
+    }
+
+    #[test]
+    fn mark_send_intent_uncertain_keeps_done_intents() {
+        // Follow-up/pr01-review, T-PR1-02.
+        let store = Store::open_memory().unwrap();
+        let id = "scen-1@2026-12-02T00:00:00+00:00";
+        assert!(store
+            .claim_send_intent(id, "scen-1", "2026-12-02T00:00:00+00:00", "nonce-1")
+            .unwrap());
+        store.mark_send_intent_uncertain(id).unwrap();
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("uncertain"));
+        // A second mark is a no-op (not `in_flight` anymore).
+        store.mark_send_intent_uncertain(id).unwrap();
+        assert_eq!(store.send_intent_status(id).as_deref(), Some("uncertain"));
+    }
+
+    #[test]
+    fn delete_send_intents_for_scenario_only_touches_that_scenario() {
+        // Follow-up/pr01-review, T-PR1-07.
+        let store = Store::open_memory().unwrap();
+        for scen in ["scen-1", "scen-2"] {
+            let id = format!("{scen}@2026-12-02T00:00:00+00:00");
+            assert!(store
+                .claim_send_intent(&id, scen, "2026-12-02T00:00:00+00:00", "nonce-1")
+                .unwrap());
+        }
+        assert_eq!(store.delete_send_intents_for_scenario("scen-1").unwrap(), 1);
+        assert!(store
+            .send_intent_status("scen-1@2026-12-02T00:00:00+00:00")
+            .is_none());
+        assert_eq!(
+            store
+                .send_intent_status("scen-2@2026-12-02T00:00:00+00:00")
+                .as_deref(),
+            Some("in_flight")
+        );
+    }
+
+    #[test]
+    fn prune_send_intents_keeps_latest_consumed_run() {
+        // Follow-up/pr01-review, T-PR1-09: only terminal intents
+        // older than retention AND behind the scenario's persisted
+        // `last_run_at` are pruned; the latest consumed run's
+        // intent and any `in_flight` row stay.
+        let store = Store::open_memory().unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let old = today - chrono::Duration::days(31);
+        let mut scenario = Scenario::new("test");
+        scenario.id = "scen-1".to_string();
+        scenario.last_run_at = Some(
+            chrono::DateTime::parse_from_rfc3339("2026-11-20T00:00:00+00:00")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        );
+        store.save_scenario(&scenario).unwrap();
+        // (id, due, status, updated_at)
+        let rows = [
+            // Old + behind last_run_at -> pruned.
+            (
+                "scen-1@2026-11-01T00:00:00+00:00",
+                "2026-11-01T00:00:00+00:00",
+                "done",
+                format!("{old}T08:00:00+00:00"),
+            ),
+            // Old + exactly last_run_at -> kept (latest run).
+            (
+                "scen-1@2026-11-20T00:00:00+00:00",
+                "2026-11-20T00:00:00+00:00",
+                "done",
+                format!("{old}T09:00:00+00:00"),
+            ),
+            // Old + uncertain + behind last_run_at -> pruned.
+            (
+                "scen-1@2026-11-02T00:00:00+00:00",
+                "2026-11-02T00:00:00+00:00",
+                "uncertain",
+                format!("{old}T10:00:00+00:00"),
+            ),
+            // Old but still in_flight -> kept.
+            (
+                "scen-1@2026-11-03T00:00:00+00:00",
+                "2026-11-03T00:00:00+00:00",
+                "in_flight",
+                format!("{old}T11:00:00+00:00"),
+            ),
+            // Behind last_run_at but fresh -> kept.
+            (
+                "scen-1@2026-11-04T00:00:00+00:00",
+                "2026-11-04T00:00:00+00:00",
+                "done",
+                format!("{today}T08:00:00+00:00"),
+            ),
+        ];
+        {
+            let conn = store.db.lock().unwrap();
+            for (id, due, status, at) in &rows {
+                conn.execute(
+                    "INSERT INTO send_intents (id, scenario_id, due, status, nonce, created_at, updated_at)
+                     VALUES (?1, 'scen-1', ?2, ?3, 'n', ?4, ?4)",
+                    params![id, due, status, at],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(store.prune_send_intents(30).unwrap(), 2);
+        assert!(store
+            .send_intent_status("scen-1@2026-11-20T00:00:00+00:00")
+            .is_some());
+        assert!(store
+            .send_intent_status("scen-1@2026-11-03T00:00:00+00:00")
+            .is_some());
+        assert!(store
+            .send_intent_status("scen-1@2026-11-04T00:00:00+00:00")
+            .is_some());
+        // Retention disabled deletes nothing.
+        assert_eq!(store.prune_send_intents(0).unwrap(), 0);
     }
 
     #[test]
