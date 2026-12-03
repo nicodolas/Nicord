@@ -1,6 +1,6 @@
 //! Nicord — desktop Discord scheduled sender (webhook or your own account).
-//! Library root: every module lives here so integration tests in
-//! `tests/` can `use nicord::...`. The binary (`src/main.rs`) is
+//! Library root: the modules the integration tests import live here
+//! so `tests/` can `use nicord::...`. The binary (`src/main.rs`) is
 //! only a thin `main()` that calls [`run()`].
 //!
 //! ⚠️  The account (self-bot) mode is forbidden by Discord's Terms of
@@ -8,31 +8,36 @@
 //! account. Nicord makes no guarantee you will never be banned. Webhook
 //! mode is the official, recommended alternative.
 
+// Only the modules the integration tests import stay `pub`
+// (A2-PR10-06): making every module public suppressed the
+// `dead_code` lint for the public items, so unused code in the rest
+// of the crate went unnoticed. `gateway` / `updater` go public again
+// once their test injection lands.
 pub mod antiban;
-pub mod apidata;
-pub mod app;
-pub mod autostart;
-pub mod backup;
-pub mod crypto;
+mod apidata;
+mod app;
+mod autostart;
+mod backup;
+mod crypto;
 pub mod destination;
 pub mod discord;
-pub mod embed;
-pub mod gateway;
-pub mod health;
-pub mod i18n;
-pub mod notify;
-pub mod poll;
-pub mod preview;
+mod embed;
+mod gateway;
+mod health;
+mod i18n;
+mod notify;
+mod poll;
+mod preview;
 pub mod scenario;
 pub mod scheduler;
-pub mod secret_store;
-pub mod spintax;
+mod secret_store;
+mod spintax;
 pub mod store;
-pub mod theme;
-pub mod timeline;
+mod theme;
+mod timeline;
 #[cfg(target_os = "windows")]
-pub mod tray;
-pub mod updater;
+mod tray;
+mod updater;
 pub mod webhook;
 
 use app::NicordApp;
