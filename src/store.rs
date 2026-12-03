@@ -1726,6 +1726,10 @@ mod tests {
                 "cols: {cols:?}"
             );
         }
+        // A8-PR10-01: drop the file store first — on Windows the
+        // open SQLite connection (WAL: .db, -wal, -shm) blocks
+        // deleting the directory below.
+        drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
