@@ -16,13 +16,16 @@ pub fn memory_store() -> Arc<Store> {
 
 /// Anti-ban config that never waits, so `send_once` returns at once
 /// instead of sleeping on jitter (default 5–25s) or a sleep window:
+/// intervals 0 (A2-PR10-03: the old 5s `min_interval_secs` /
+/// `hard_floor_secs` made `effective_interval_secs()` 5s, so
+/// consecutive user-mode sends still waited ~5s despite this doc),
 /// jitter 0, sleep window 0..0 (disabled — `in_sleep_window` is
 /// false for every hour when start == end == 0), no auto-typing,
 /// auto-delete, or auto-break.
 pub fn fast_antiban() -> AntiBanConfig {
     AntiBanConfig {
-        min_interval_secs: 5,
-        hard_floor_secs: 5,
+        min_interval_secs: 0,
+        hard_floor_secs: 0,
         jitter_min_secs: 0,
         jitter_max_secs: 0,
         sleep_start_hour: 0,
