@@ -710,6 +710,16 @@ fn apply_import_with(
     // (`Zeroizing` drop) as soon as it has been stored, and the
     // list is empty when the loop ends (B2-D13).
     for (entry, plain, slot) in pending_secrets.drain(..) {
+        // A destination dropped by validation must not leave an
+        // orphaned keyring entry: its secret was queued in phase 1b
+        // before `validate()` ran, so skip it here, before any
+        // keyring write. The dropped plaintext is wiped by the
+        // `Zeroizing` drop on `continue` (T2-PR9-08).
+        if let SecretSlot::Destination(id) = &slot {
+            if !imported_dests.iter().any(|d| d.id == *id) {
+                continue;
+            }
+        }
         let stored = match store_secret_with(&entry, &plain, kr) {
             Ok(stored) => stored,
             Err(e) => {
@@ -959,6 +969,36 @@ mod tests {
             kr.get(&destination_entry(&dests[0].id)).unwrap(),
             "https://discord.com/api/webhooks/9/xyz"
         );
+    }
+
+    #[test]
+    fn skipped_destination_leaves_no_orphan_keyring_entry() {
+        use crate::secret_store::{Keyring, MockKeyring};
+        let store = test_store();
+        let cfg = AppConfig {
+            encrypted_token: encrypt_token("tok-abc").unwrap(),
+            ..AppConfig::default()
+        };
+        let mut d = Destination::new("D1");
+        d.encrypted_url = encrypt_token("https://discord.com/api/webhooks/9/xyz").unwrap();
+        store.save_destination(&d).unwrap();
+        let (mut file, _) =
+            build_export_with_iterations(&store, &cfg, ExportMode::Portable, "correct horse", 1000)
+                .unwrap();
+        // Break validation after the URL decrypts: an empty name
+        // fails `validate()`, but the portable URL itself decrypts
+        // fine, so phase 1b queues the secret before the
+        // destination is dropped (T2-PR9-08).
+        file.destinations[0].name = String::new();
+        let dest_id = file.destinations[0].id.clone();
+        let kr = MockKeyring::new(true);
+        let (_, report) = apply_import_with(&store, &file, "correct horse", &kr).unwrap();
+        assert_eq!(report.destinations_skipped, 1);
+        assert_eq!(report.destinations_imported, 0);
+        assert!(store.load_destinations().unwrap().is_empty());
+        // No orphan: phase 3 must not have written the skipped
+        // destination's URL into the keyring.
+        assert!(kr.get(&destination_entry(&dest_id)).is_err());
     }
 
     #[test]
