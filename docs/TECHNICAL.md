@@ -315,7 +315,7 @@ server name fetched once at engine start (`get_me` + `list_guilds`).
   entry lives in Credential Manager, so it is DPAPI-protected),
   generated once on first use and reused afterwards. Only when
   the keyring itself is unreachable does a blob fall back to a
-  key derived from the machine ID + the real OS user id — the real
+  key derived from the machine ID + the real OS user id when the keyring is unreachable or a write fails — the real
   UID from `/proc/self/status` on Unix (the `USER`/`USERNAME` env
   vars are only a last resort when `/proc` is unreadable), username
   + computer name on Windows — and that fallback logs a loud
