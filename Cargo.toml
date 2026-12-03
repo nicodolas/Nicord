@@ -51,6 +51,8 @@ winreg = "0.55"
 
 [dev-dependencies]
 rand_chacha = "0.9"
+# Property tests (Phase 0, plan §4): proptest runs on stable.
+proptest = "1"
 
 [profile.release]
 opt-level = 3

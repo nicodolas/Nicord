@@ -71,6 +71,23 @@ impl WebhookUrl {
 /// No `url` crate is used (it is not a dependency): the checks below
 /// are deliberately explicit and covered by unit tests.
 pub fn parse_webhook_url(raw: &str) -> Result<WebhookUrl, String> {
+    parse_webhook_url_inner(raw, true)
+}
+
+/// Test-only parse: same shape checks as [`parse_webhook_url`], but
+/// the host must be loopback (`127.0.0.1`, `localhost`, `[::1]`,
+/// with an optional port) for either scheme — the mock server only
+/// (A2-PR10-01: an `https://` URL to any host used to pass here,
+/// which would let a caller send the webhook token and message
+/// content to a stranger). Used only by
+/// [`WebhookClient::new_for_test`]; production code must never call
+/// this — a webhook URL that does not point at Discord would send
+/// message content to a stranger.
+pub fn parse_webhook_url_for_test(raw: &str) -> Result<WebhookUrl, String> {
+    parse_webhook_url_inner(raw, false)
+}
+
+fn parse_webhook_url_inner(raw: &str, enforce_discord_host: bool) -> Result<WebhookUrl, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("webhook URL đang trống".into());
@@ -88,27 +105,57 @@ pub fn parse_webhook_url(raw: &str) -> Result<WebhookUrl, String> {
     // `s[..8]` panics when byte 8 falls inside a multi-byte char
     // (e.g. pasted "€€€€..."). The prefix is pure ASCII, so byte
     // comparison is exact, and slicing at 8 is safe once it matched.
-    let prefix_ok = s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"https://");
-    if !prefix_ok {
-        return Err("webhook URL phải bắt đầu bằng https://discord.com/api/webhooks/".into());
-    }
-    let rest = &s[8..];
+    // Test mode additionally accepts plain `http://`; either scheme
+    // is restricted to a loopback host (the mock server) — see the
+    // check below (A2-PR10-01).
+    let (scheme, scheme_len): (&str, usize) =
+        if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+            ("https", 8)
+        } else if !enforce_discord_host
+            && s.len() >= 7
+            && s.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+        {
+            ("http", 7)
+        } else {
+            return Err("webhook URL phải bắt đầu bằng https://discord.com/api/webhooks/".into());
+        };
+    let rest = &s[scheme_len..];
     let slash = rest
         .find('/')
         .ok_or("webhook URL phải bắt đầu bằng https://discord.com/api/webhooks/")?;
     let host_raw = &rest[..slash];
     let path_and_query = &rest[slash..];
-    // Reject userinfo / ports / query-in-host tricks outright.
-    if host_raw.is_empty()
-        || host_raw.contains('@')
-        || host_raw.contains(':')
-        || host_raw.contains('?')
-    {
+    // Reject userinfo / query-in-host tricks outright. Ports are
+    // rejected in production (Discord webhooks never carry one);
+    // test mode allows a port so the mock server can listen on
+    // 127.0.0.1:0.
+    if host_raw.is_empty() || host_raw.contains('@') || host_raw.contains('?') {
         return Err("host của webhook URL phải là discord.com".into());
     }
-    let host = host_raw.to_ascii_lowercase();
-    if host != "discord.com" && host != "discordapp.com" {
+    if enforce_discord_host && host_raw.contains(':') {
         return Err("host của webhook URL phải là discord.com".into());
+    }
+    // Split an optional :port (test mode only) before the host check.
+    // IPv6 literals keep their brackets: `[::1]:8080` splits after
+    // the closing `]` so the host stays `[::1]` — a plain
+    // `split(':')` cuts the literal at its first colon and yields
+    // `[`, which could never match the allowance below (A2-PR10-05).
+    let host = if let Some(bracketed) = host_raw.strip_prefix('[') {
+        match bracketed.find(']') {
+            Some(end) => format!("[{}]", &bracketed[..end]),
+            // Unbalanced bracket: no valid host; the check below rejects it.
+            None => host_raw.to_string(),
+        }
+    } else {
+        host_raw.split(':').next().unwrap_or("").to_string()
+    }
+    .to_ascii_lowercase();
+    if enforce_discord_host {
+        if host != "discord.com" && host != "discordapp.com" {
+            return Err("host của webhook URL phải là discord.com".into());
+        }
+    } else if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return Err("webhook URL test chỉ cho phép tới máy cục bộ".into());
     }
     // Path: ignore any query string (we rebuild ?wait=true ourselves).
     let path = path_and_query.split('?').next().unwrap_or("");
@@ -128,7 +175,11 @@ pub fn parse_webhook_url(raw: &str) -> Result<WebhookUrl, String> {
     if token.is_empty() {
         return Err("webhook URL thiếu token".into());
     }
-    let base_url = format!("https://{host}/api/webhooks/{id}/{token}");
+    // Rebuild from the parsed parts (never echo the raw input):
+    // production always rebuilds as https://discord.com(...);
+    // test mode keeps the actual scheme/host:port of the mock URL.
+    let url_host = host_raw.to_ascii_lowercase();
+    let base_url = format!("{scheme}://{url_host}/api/webhooks/{id}/{token}");
     let execute_url = format!("{base_url}?wait=true");
     let token_tail: String = token
         .chars()
@@ -207,6 +258,20 @@ impl WebhookClient {
             avatar_url_override: String::new(),
             thread_id: String::new(),
         })
+    }
+
+    /// Test-only constructor: builds a client from a raw webhook URL
+    /// that may point at the local mock server (`http://127.0.0.1:…`)
+    /// instead of `discord.com` — see [`parse_webhook_url_for_test`].
+    /// Returns `None` when the URL shape is invalid or the HTTP
+    /// client cannot be built. Production code must never call this:
+    /// it exists so integration tests can exercise the webhook send
+    /// path without touching the real Discord API. (It is a plain
+    /// `pub` fn rather than `#[cfg(test)]` because integration tests
+    /// in `tests/` link the library built without `cfg(test)`.)
+    pub fn new_for_test(raw_url: &str, username_override: &str) -> Option<Self> {
+        let url = parse_webhook_url_for_test(raw_url).ok()?;
+        Self::new(url, username_override)
     }
 
     pub fn with_avatar_url(mut self, url: &str) -> Self {
@@ -663,6 +728,52 @@ mod tests {
         assert!(parse_webhook_url("https://discord.com@evil.com/api/webhooks/1/tok").is_err());
         assert!(parse_webhook_url("https://discord.com:8443/api/webhooks/1/tok").is_err());
         assert!(parse_webhook_url("https://evil.com/api/webhooks/1/tok").is_err());
+    }
+
+    #[test]
+    fn parse_for_test_rejects_https_to_any_host() {
+        // A2-PR10-01: the test parser used to restrict only `http`
+        // URLs to loopback, so `https://` to any host passed — a
+        // caller could send the webhook token to a stranger.
+        assert!(parse_webhook_url_for_test("https://evil.com/api/webhooks/1/tok").is_err());
+        assert!(
+            parse_webhook_url_for_test("https://discord.com/api/webhooks/1/tok").is_err(),
+            "test mode is loopback-only, even for discord.com"
+        );
+        assert!(
+            parse_webhook_url_for_test("https://127.0.0.1.evil.com/api/webhooks/1/tok").is_err()
+        );
+    }
+
+    #[test]
+    fn parse_for_test_accepts_loopback_both_schemes() {
+        // Loopback is allowed with an optional port, either scheme.
+        let u = parse_webhook_url_for_test("http://127.0.0.1:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "127.0.0.1");
+        assert_eq!(u.id, "42");
+        let u =
+            parse_webhook_url_for_test("https://127.0.0.1:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "127.0.0.1");
+        let u = parse_webhook_url_for_test("http://localhost:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "localhost");
+    }
+
+    #[test]
+    fn parse_for_test_accepts_ipv6_loopback() {
+        // A2-PR10-05: `split(':')` cut `[::1]` to `[`, so the
+        // allowance could never match and IPv6 loopback was always
+        // rejected.
+        let u = parse_webhook_url_for_test("http://[::1]:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "[::1]");
+        assert_eq!(u.id, "42");
+        let u = parse_webhook_url_for_test("http://[::1]/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "[::1]");
+        let u = parse_webhook_url_for_test("https://[::1]:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "[::1]");
+        // A non-loopback IPv6 literal is still rejected.
+        assert!(
+            parse_webhook_url_for_test("http://[2001:db8::1]:8080/api/webhooks/42/tok123").is_err()
+        );
     }
 
     #[test]

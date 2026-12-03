@@ -40,6 +40,10 @@ pub struct Gateway {
     task_alive: Arc<AtomicBool>,
     /// Stop requested (engine shutdown).
     stop: Arc<AtomicBool>,
+    /// Gateway WebSocket URL. Production is [`GATEWAY_URL`]; tests
+    /// point it at a local mock gateway via
+    /// [`Gateway::new_with_url`] / [`Gateway::connect_once_with_url`].
+    gateway_url: String,
 }
 
 /// Drop guard: clears `task_alive` when the connection task ends for
@@ -60,10 +64,19 @@ impl Default for Gateway {
 
 impl Gateway {
     pub fn new() -> Self {
+        Self::new_with_url(GATEWAY_URL)
+    }
+
+    /// Same as [`Gateway::new`], but the background connection task
+    /// dials `url` instead of `wss://gateway.discord.gg`. Test-only
+    /// in practice (integration tests point it at the mock WebSocket
+    /// gateway); production code always uses `new`.
+    pub fn new_with_url(url: &str) -> Self {
         Self {
             session_id: Arc::new(RwLock::new(None)),
             task_alive: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
+            gateway_url: url.to_string(),
         }
     }
 
@@ -91,9 +104,10 @@ impl Gateway {
         let session = self.session_id.clone();
         let alive = self.task_alive.clone();
         let stop = self.stop.clone();
+        let url = self.gateway_url.clone();
         tokio::spawn(async move {
             let _guard = AliveGuard(alive);
-            run_connection_loop(token, session, stop).await;
+            run_connection_loop(token, session, stop, &url).await;
         });
     }
 
@@ -108,8 +122,19 @@ impl Gateway {
     /// then close and return the session id. Used by the UI "Test"
     /// button, which runs in its own short-lived runtime.
     pub async fn connect_once(token: &str, timeout: Duration) -> Result<String, DiscordError> {
+        Self::connect_once_with_url(token, timeout, GATEWAY_URL).await
+    }
+
+    /// Same as [`Gateway::connect_once`], but dials `url` instead of
+    /// [`GATEWAY_URL`]. Test-only in practice (integration tests point
+    /// it at the mock WebSocket gateway).
+    pub async fn connect_once_with_url(
+        token: &str,
+        timeout: Duration,
+        url: &str,
+    ) -> Result<String, DiscordError> {
         let deadline = Instant::now() + timeout;
-        let (mut ws, _) = tokio::time::timeout(timeout, connect_async(GATEWAY_URL))
+        let (mut ws, _) = tokio::time::timeout(timeout, connect_async(url))
             .await
             .map_err(|_| DiscordError::Other("kết nối gateway hết thời gian".into()))?
             .map_err(|e| DiscordError::Other(format!("kết nối gateway thất bại: {e}")))?;
@@ -207,10 +232,11 @@ async fn run_connection_loop(
     token: String,
     session: Arc<RwLock<Option<String>>>,
     stop: Arc<AtomicBool>,
+    url: &str,
 ) {
     let mut backoff = Duration::from_secs(2);
     while !stop.load(Ordering::SeqCst) {
-        match connect_and_run(&token, &session, &stop).await {
+        match connect_and_run(&token, &session, &stop, url).await {
             Ok(()) => {
                 // Clean end (stop requested or orderly close): reset
                 // the backoff; the loop condition exits on stop.
@@ -237,8 +263,9 @@ async fn connect_and_run(
     token: &str,
     session: &Arc<RwLock<Option<String>>>,
     stop: &Arc<AtomicBool>,
+    url: &str,
 ) -> Result<(), ()> {
-    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(GATEWAY_URL))
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(url))
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;

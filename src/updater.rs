@@ -235,6 +235,14 @@ pub enum CheckResult {
 /// One background check against the public Releases API. Sends no user
 /// data — only a User-Agent. Never panics on bad responses.
 pub async fn check_for_update() -> CheckResult {
+    check_for_update_with_url(RELEASES_LATEST_URL).await
+}
+
+/// Same as [`check_for_update`], but fetches the release JSON from
+/// `url` instead of [`RELEASES_LATEST_URL`]. Test-only in practice
+/// (integration tests point it at the mock HTTP server serving a
+/// fake release JSON); production code always uses `check_for_update`.
+pub async fn check_for_update_with_url(url: &str) -> CheckResult {
     let client = match reqwest::Client::builder()
         .user_agent(format!("Nicord/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
@@ -250,7 +258,7 @@ pub async fn check_for_update() -> CheckResult {
         }
     };
     let resp = match client
-        .get(RELEASES_LATEST_URL)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
