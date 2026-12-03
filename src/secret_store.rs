@@ -264,22 +264,15 @@ pub fn encrypt_machine_blob_with(plaintext: &str, kr: &dyn Keyring) -> Result<St
 }
 
 /// Decrypt a machine blob: tries the current blob key first, then
-/// the legacy derived key, so blobs written before the KEK existed
-/// (or after the KEK entry was lost) still decrypt.
+/// the derived keys (`decrypt_token` tries the current derived key
+/// and the pre-PR-05 legacy derivation, T2-PR9-02), so blobs
+/// written before the KEK existed — or before PR-05 changed the
+/// derivation inputs — still decrypt.
 pub fn decrypt_machine_blob_with(blob_b64: &str, kr: &dyn Keyring) -> Result<String, String> {
     let key = blob_key_with(kr);
     match decrypt_with_key(&key, blob_b64) {
         Ok(plain) => Ok(plain),
-        Err(first_err) => {
-            let legacy = machine_key();
-            if *key != *legacy {
-                // `decrypt_token` is the legacy path (derived key).
-                if let Ok(plain) = decrypt_token(blob_b64) {
-                    return Ok(plain);
-                }
-            }
-            Err(first_err)
-        }
+        Err(first_err) => decrypt_token(blob_b64).map_err(|_| first_err),
     }
 }
 
@@ -422,6 +415,7 @@ impl Keyring for MockKeyring {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::legacy_machine_key;
 
     #[test]
     fn keyring_thread_returns_the_result() {
@@ -521,10 +515,15 @@ mod tests {
 
     #[test]
     fn legacy_derived_key_blob_still_decrypts() {
-        // Blobs written before the KEK existed (encrypted with
-        // the derived machine key) must keep decrypting.
+        // Blobs written before PR-05 (encrypted with the legacy
+        // derivation from `USER`/`USERNAME`, T2-PR9-02) must keep
+        // decrypting. The fixture here is a REAL legacy blob: it
+        // is encrypted with the legacy key itself, not with the
+        // current `encrypt_token` — the old version of this test
+        // used `encrypt_token`, which only proved a new-key
+        // round trip.
         let kr = MockKeyring::new(true);
-        let legacy = encrypt_token("old-secret").unwrap();
+        let legacy = encrypt_with_key(&legacy_machine_key(), "old-secret").unwrap();
         assert_eq!(load_secret_with(&legacy, &kr).unwrap(), "old-secret");
         // Migration of a legacy blob still works.
         let migrated = migrate_secret_with(&legacy, ENTRY_LEGACY_WEBHOOK, &kr).unwrap();

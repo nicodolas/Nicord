@@ -32,9 +32,13 @@ use zeroize::Zeroizing;
 /// confidentiality against a local attacker. Callers that encrypt
 /// a user secret with it must warn loudly (see `secret_store`).
 ///
-/// The derivation is kept stable on purpose: blobs written by
-/// older versions must still decrypt (decryption tries the KEK
-/// first, then this key). Do not change the inputs.
+/// PR-05 changed the derivation's user input (T2-PR9-02): before
+/// PR-05 it hashed the `USER`/`USERNAME` environment variables,
+/// which any process can spoof. Decryption still tries that old
+/// derivation — see `legacy_machine_key` — so blobs written by
+/// older versions keep decrypting: KEK first, then this key,
+/// then the legacy key (see `decrypt_token`). Do not change the
+/// inputs of either derivation.
 pub fn machine_key() -> Zeroizing<[u8; 32]> {
     let machine_id = std::fs::read_to_string("/etc/machine-id").unwrap_or_else(|_| {
         tracing::warn!(
@@ -75,16 +79,49 @@ fn real_user_id() -> String {
         tracing::warn!(
             "không đọc được UID thật từ /proc/self/status — dùng biến môi trường USER làm dự phòng"
         );
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "unknown".to_string())
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".to_string());
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_string());
-        return format!("{host}\\{user}");
+        format!("{host}\\{user}")
     }
-    std::env::var("USER")
+}
+
+/// The pre-PR-05 machine-key derivation (T2-PR9-02), kept
+/// byte-identical for decryption only: SHA-256 over
+/// `"nicord-machine-key-v1" || machine-id.trim() || user`, where
+/// `user` is the `USER`/`USERNAME` environment variable (or
+/// `"unknown"`). PR-05 replaced that input with the real OS user
+/// id because env vars can be spoofed, which changed the key —
+/// so every blob written before PR-05 is encrypted with THIS key
+/// and would be lost without this fallback. Never encrypt with
+/// it; new blobs use `machine_key` (or the KEK). Do not change
+/// the inputs: the test below pins them with a fixed blob.
+pub fn legacy_machine_key() -> Zeroizing<[u8; 32]> {
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .unwrap_or_else(|_| "nicord-fallback-machine".to_string());
+    let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    legacy_machine_key_from(&machine_id, &user)
+}
+
+/// Pure form of `legacy_machine_key`, for the fixed-vector test:
+/// the same hash, with the machine id and user supplied by the
+/// caller instead of read from the machine.
+fn legacy_machine_key_from(machine_id: &str, user: &str) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nicord-machine-key-v1");
+    hasher.update(machine_id.trim().as_bytes());
+    hasher.update(user.as_bytes());
+    let out = hasher.finalize();
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&out[..32]);
+    key
 }
 
 /// Encrypt with an explicit 32-byte key. Output: base64(nonce[12]
@@ -133,15 +170,33 @@ pub fn encrypt_token(token: &str) -> Result<String, String> {
 }
 
 /// Decrypt a token produced by `encrypt_token`. Last-resort API:
-/// see `encrypt_token`.
+/// see `encrypt_token`. Tries the current machine key first, then
+/// the pre-PR-05 legacy derivation (T2-PR9-02), so blobs written
+/// before PR-05 changed the derivation inputs still decrypt.
 pub fn decrypt_token(blob_b64: &str) -> Result<String, String> {
-    decrypt_with_key(&machine_key(), blob_b64).map_err(|e| {
-        if e.contains("giải mã thất bại") {
-            "giải mã thất bại — token đã được mã hóa trên máy khác".to_string()
-        } else {
-            e
+    let current = machine_key();
+    match decrypt_with_key(&current, blob_b64) {
+        Ok(plain) => Ok(plain),
+        Err(first_err) => {
+            let legacy = legacy_machine_key();
+            if *legacy != *current {
+                if let Ok(plain) = decrypt_with_key(&legacy, blob_b64) {
+                    return Ok(plain);
+                }
+            }
+            Err(map_decrypt_error(first_err))
         }
-    })
+    }
+}
+
+/// The error message never says which key was wrong beyond the
+/// generic hint — a wrong passphrase and a corrupt file look the same.
+fn map_decrypt_error(e: String) -> String {
+    if e.contains("giải mã thất bại") {
+        "giải mã thất bại — token đã được mã hóa trên máy khác".to_string()
+    } else {
+        e
+    }
 }
 
 /// PBKDF2-HMAC-SHA256 (RFC 2898) via the audited `pbkdf2` crate
@@ -277,6 +332,39 @@ mod tests {
         assert_ne!(&*a, &[0u8; 32]);
         fn assert_zeroizing(_: &Zeroizing<[u8; 32]>) {}
         assert_zeroizing(&a);
+    }
+
+    #[test]
+    fn legacy_derivation_fixture_decrypts() {
+        // T2-PR9-02: this blob was encrypted with the PRE-PR-05
+        // derivation (machine-id "0123456789abcdef0123456789abcdef"
+        // + user "legacy-user", see `legacy_machine_key_from`).
+        // It pins the legacy derivation byte-identical: if anyone
+        // changes the legacy inputs, this blob stops decrypting
+        // and the test fails. (The nonce is random per encryption,
+        // so these exact bytes were captured once from a real run
+        // — any valid blob for these inputs works as the fixture.)
+        let blob = "ZVb5K8t+KxxyQG022H2tiXa35LRR5LkwTeBjd3YbR2LMDL/8HVg=";
+        let key = legacy_machine_key_from("0123456789abcdef0123456789abcdef", "legacy-user");
+        assert_eq!(decrypt_with_key(&key, blob).unwrap(), "old-secret");
+    }
+
+    #[test]
+    fn decrypt_token_falls_back_to_legacy_derivation() {
+        // T2-PR9-02: a blob encrypted with the legacy (pre-PR-05)
+        // derivation must decrypt through `decrypt_token`, which
+        // tries the current key first and the legacy key second.
+        let blob = encrypt_with_key(&legacy_machine_key(), "old-secret").unwrap();
+        if *legacy_machine_key() != *machine_key() {
+            // On this machine the two derivations differ, so the
+            // current key alone must NOT open the legacy blob —
+            // proving the legacy attempt is what saves it. (On
+            // macOS the derivations coincide and this check is
+            // skipped; the fixture test above still pins the
+            // legacy derivation itself.)
+            assert!(decrypt_with_key(&machine_key(), &blob).is_err());
+        }
+        assert_eq!(decrypt_token(&blob).unwrap(), "old-secret");
     }
 
     #[test]

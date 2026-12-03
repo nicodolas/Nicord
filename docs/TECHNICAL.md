@@ -319,9 +319,10 @@ server name fetched once at engine start (`get_me` + `list_guilds`).
   `USER`/`USERNAME` environment variables, which can be
   spoofed) — and that fallback logs a loud warning every time
   and is surfaced in the startup health report. The derived key
-  is kept stable so blobs written by older versions still
-  decrypt (decryption tries the KEK first, then the derived
-  key). Either way, treat blob-fallback storage as protection
+  changed in PR-05 (it used to hash `USER`/`USERNAME`);
+  decryption tries the KEK first, then the current derived key,
+  then the pre-PR-05 derived key, so blobs written by older
+  versions still decrypt. Either way, treat blob-fallback storage as protection
   against casual inspection only, never as confidentiality
   against a local attacker; the keyring is the real protection
   where available.
