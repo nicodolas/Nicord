@@ -40,12 +40,18 @@ pub struct HealthIssue {
 const MAX_ROWS_PER_KIND: usize = 5;
 
 /// Run every startup check. `destinations` and `scenarios` are the
-/// currently loaded lists; `config` is the loaded config. The order
-/// is worst-first (errors, then warnings, then info).
+/// currently loaded lists; `config` is the loaded config.
+/// `kek_accessible` says whether a usable machine KEK could be
+/// read from the OS keyring (see
+/// `crate::secret_store::machine_kek_available`); when it is true,
+/// machine blobs are presumed KEK-backed and are not counted as
+/// unprotected. The order is worst-first (errors, then warnings,
+/// then info).
 pub fn startup_checks(
     config: &AppConfig,
     destinations: &[Destination],
     scenarios: &[Scenario],
+    kek_accessible: bool,
 ) -> Vec<HealthIssue> {
     let mut issues = Vec::new();
     let webhook_mode = config.send_mode == SendMode::Webhook;
@@ -128,14 +134,31 @@ pub fn startup_checks(
     // against casual inspection — the user must know to unlock
     // their platform store and re-save the secret so it moves
     // into the keyring.
-    let blob_secrets = (!config.encrypted_token.trim().is_empty()
-        && !config.encrypted_token.starts_with("kr:")) as usize
-        + (!config.encrypted_webhook_url.trim().is_empty()
-            && !config.encrypted_webhook_url.starts_with("kr:")) as usize
-        + destinations
-            .iter()
-            .filter(|d| !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:"))
-            .count();
+    //
+    // T2-PR9-05: a blob encrypted with the KEK is protected by
+    // the keyring after all (the KEK itself lives there), even
+    // though the stored string carries no `kr:` prefix — so
+    // when a usable KEK is readable, blobs are not counted here.
+    // The stored string alone cannot tell a KEK-backed blob from
+    // an older derived-key blob, so this is a heuristic: a
+    // pre-KEK blob may stop warning once a KEK exists. New blobs
+    // are always written with the KEK when the keyring is
+    // reachable, so the heuristic is right for every blob the
+    // current version writes.
+    let blob_secrets = if kek_accessible {
+        0
+    } else {
+        (!config.encrypted_token.trim().is_empty() && !config.encrypted_token.starts_with("kr:"))
+            as usize
+            + (!config.encrypted_webhook_url.trim().is_empty()
+                && !config.encrypted_webhook_url.starts_with("kr:")) as usize
+            + destinations
+                .iter()
+                .filter(|d| {
+                    !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:")
+                })
+                .count()
+    };
     if blob_secrets > 0 {
         issues.push(HealthIssue {
             severity: Severity::Warning,
@@ -216,7 +239,7 @@ mod tests {
 
     #[test]
     fn empty_webhook_setup_reports_error_and_info() {
-        let issues = startup_checks(&webhook_config(), &[], &[]);
+        let issues = startup_checks(&webhook_config(), &[], &[], false);
         assert!(issues.iter().any(|i| i.severity == Severity::Error));
         assert!(issues
             .iter()
@@ -232,7 +255,7 @@ mod tests {
         d.failure_state = FailureState::Paused404;
         let mut cfg = webhook_config();
         cfg.global_daily_cap = 0;
-        let issues = startup_checks(&cfg, &[d], &[]);
+        let issues = startup_checks(&cfg, &[d], &[], false);
         assert!(issues
             .iter()
             .any(|i| i.message.contains("Kênh A") && i.message.contains("tạm dừng")));
@@ -251,7 +274,7 @@ mod tests {
         let mut s = Scenario::new("Kịch bản");
         s.destination_ids = vec!["d1".to_string()];
         s.enabled = true;
-        let issues = startup_checks(&cfg, &[d], &[s]);
+        let issues = startup_checks(&cfg, &[d], &[s], false);
         assert!(issues.is_empty(), "expected no issues, got: {issues:?}");
     }
 
@@ -263,13 +286,13 @@ mod tests {
         d.encrypted_url = "AAAA_nonce_and_ciphertext".to_string();
         let mut cfg = webhook_config();
         cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
-        let issues = startup_checks(&cfg, &[d.clone()], &[]);
+        let issues = startup_checks(&cfg, &[d.clone()], &[], false);
         assert!(issues.iter().any(|i| i.severity == Severity::Warning
             && i.message.contains("mã hoá theo máy")
             && i.message.contains("không dùng khóa hệ thống")));
         // The same setup with keyring references stays quiet.
         d.encrypted_url = "kr:destination:test".to_string();
-        let issues = startup_checks(&cfg, &[d], &[]);
+        let issues = startup_checks(&cfg, &[d], &[], false);
         assert!(
             !issues.iter().any(|i| i.message.contains("mã hoá theo máy")),
             "unexpected blob warning: {issues:?}"
@@ -277,10 +300,32 @@ mod tests {
     }
 
     #[test]
+    fn kek_backed_blobs_do_not_warn() {
+        // T2-PR9-05: when a usable KEK is readable from the
+        // keyring, machine blobs are presumed KEK-backed — their
+        // protection does come from the keyring — so no fallback
+        // warning, even though the stored string has no `kr:`.
+        let mut d = Destination::new("Kênh A");
+        d.encrypted_url = "AAAA_nonce_and_ciphertext".to_string();
+        let mut cfg = webhook_config();
+        cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
+        let issues = startup_checks(&cfg, &[d.clone()], &[], true);
+        assert!(
+            !issues.iter().any(|i| i.message.contains("mã hoá theo máy")),
+            "KEK-backed blob must not warn: {issues:?}"
+        );
+        // Same blob, KEK not readable: the warning is back.
+        let issues = startup_checks(&cfg, &[d], &[], false);
+        assert!(issues
+            .iter()
+            .any(|i| i.severity == Severity::Warning && i.message.contains("mã hoá theo máy")));
+    }
+
+    #[test]
     fn user_mode_without_token_errors() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.send_mode, SendMode::UserToken);
-        let issues = startup_checks(&cfg, &[], &[]);
+        let issues = startup_checks(&cfg, &[], &[], false);
         assert!(issues
             .iter()
             .any(|i| i.severity == Severity::Error && i.message.contains("token")));

@@ -392,6 +392,29 @@ pub fn encrypt_machine_blob_with(plaintext: &str, kr: &dyn Keyring) -> Result<St
     encrypt_with_key(&blob_key_with(kr), plaintext)
 }
 
+/// Whether a usable machine KEK is readable from the OS keyring
+/// right now (T2-PR9-05). Read-only: at most one `get` probe, no
+/// KEK generation and no extra `available`/`set` probes, so a
+/// health check never stalls the app the way the write path can
+/// (T2-PR9-07). The entry must decode to exactly 32 bytes — a
+/// corrupt entry is not a usable KEK, same rule as the decrypt
+/// path. An uncertain read returns `false` (conservative: the
+/// caller keeps warning rather than claiming protection it could
+/// not verify).
+pub fn machine_kek_available() -> bool {
+    machine_kek_available_with(&OsKeyring)
+}
+
+pub fn machine_kek_available_with(kr: &dyn Keyring) -> bool {
+    match kr.get(ENTRY_MACHINE_KEK) {
+        Ok(b64) => B64
+            .decode(b64.trim())
+            .map(|bytes| bytes.len() == 32)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 /// Decrypt a machine blob: tries the current blob key first, then
 /// the derived keys (`decrypt_token` tries the current derived key
 /// and the pre-PR-05 legacy derivation, T2-PR9-02), so blobs
@@ -627,6 +650,38 @@ mod tests {
         assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
         // The stored reference holds no secret material.
         assert!(!stored.contains("tok-123"));
+    }
+
+    #[test]
+    fn machine_kek_available_reads_the_stored_kek() {
+        // T2-PR9-05: the health check's KEK probe is read-only —
+        // it reports a usable stored KEK and nothing else.
+        let kr = MockKeyring::new(true);
+        assert!(!machine_kek_available_with(&kr));
+        // A valid 32-byte KEK, stored the way the blob path
+        // stores it, is reported available.
+        let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
+        assert!(!stored.starts_with(KEYRING_PREFIX));
+        assert!(machine_kek_available_with(&kr));
+        // Probing never creates or changes the entry.
+        assert_eq!(
+            kr.get(ENTRY_MACHINE_KEK).unwrap(),
+            kr.stored_value(ENTRY_MACHINE_KEK).unwrap()
+        );
+    }
+
+    #[test]
+    fn machine_kek_available_rejects_bad_entries() {
+        let kr = MockKeyring::new(true);
+        kr.set(ENTRY_MACHINE_KEK, "not-valid-base64!!!").unwrap();
+        assert!(!machine_kek_available_with(&kr));
+        kr.set(ENTRY_MACHINE_KEK, &B64.encode([7u8; 16])).unwrap();
+        assert!(!machine_kek_available_with(&kr));
+        // An uncertain read is not a usable KEK (conservative:
+        // the health warning stays on).
+        let kr = MockKeyring::failing_gets();
+        kr.set(ENTRY_MACHINE_KEK, &B64.encode([7u8; 32])).unwrap();
+        assert!(!machine_kek_available_with(&kr));
     }
 
     #[test]

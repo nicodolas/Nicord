@@ -821,7 +821,22 @@ impl NicordApp {
         self.token_valid = load_secret(&self.config.encrypted_token).is_ok();
         let destinations = self.store.load_destinations().unwrap_or_default();
         let scenarios = self.scenarios.lock().map(|l| l.clone()).unwrap_or_default();
-        self.health_issues = crate::health::startup_checks(&self.config, &destinations, &scenarios);
+        // T2-PR9-05: blobs backed by a readable KEK are protected
+        // by the keyring and must not trigger the fallback warning.
+        // Only probe the keyring when there is a blob to classify
+        // — with `kr:` references only, the answer cannot change
+        // the report, and a probe on a hung platform store can
+        // block for up to the keyring timeout.
+        let has_blob = (!self.config.encrypted_token.trim().is_empty()
+            && !self.config.encrypted_token.starts_with("kr:"))
+            || (!self.config.encrypted_webhook_url.trim().is_empty()
+                && !self.config.encrypted_webhook_url.starts_with("kr:"))
+            || destinations
+                .iter()
+                .any(|d| !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:"));
+        let kek_accessible = has_blob && crate::secret_store::machine_kek_available();
+        self.health_issues =
+            crate::health::startup_checks(&self.config, &destinations, &scenarios, kek_accessible);
         // Corrupt rows found at startup: visible here (max 5, then a
         // collapse line, matching the health module's convention).
         for w in self.load_warnings.iter().take(5) {
