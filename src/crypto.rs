@@ -2,9 +2,13 @@
 //! The token is NEVER stored in plaintext, NEVER logged, NEVER uploaded.
 //!
 //! User secrets are stored through `secret_store`, which prefers the
-//! OS keyring and falls back to these machine-key functions. Use
-//! `encrypt_token`/`decrypt_token` directly only for the fallback
-//! path and for values that are not user secrets.
+//! OS keyring and falls back to these machine-key functions. The
+//! fallback blob key is a random KEK held in the OS keyring when
+//! available (see `secret_store::machine blob`); `machine_key`
+//! below is only the last-resort derivation for when the keyring
+//! itself is unreachable. Use `encrypt_token`/`decrypt_token`
+//! directly only for the fallback path and for values that are not
+//! user secrets.
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -13,23 +17,74 @@ use aes_gcm::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
-/// Derive a 32-byte machine key from /etc/machine-id (or a fallback),
-/// the OS user, and a Nicord-specific salt. The key never leaves this machine.
-pub fn machine_key() -> [u8; 32] {
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
-        .unwrap_or_else(|_| "nicord-fallback-machine".to_string());
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".to_string());
+/// Derive a 32-byte machine key from /etc/machine-id (or a
+/// fallback), the real OS user id, and a Nicord-specific salt.
+/// The key never leaves this machine.
+///
+/// This is the LAST RESORT key (B2-D01): `secret_store` prefers a
+/// random KEK held in the OS keyring (see `machine blob` there),
+/// and only falls back to this derivation when the keyring is
+/// unavailable. The derivation is deliberately weak — the machine
+/// id is world-readable and the user id is public — so a blob
+/// encrypted with it is obfuscation against casual copying, never
+/// confidentiality against a local attacker. Callers that encrypt
+/// a user secret with it must warn loudly (see `secret_store`).
+///
+/// The derivation is kept stable on purpose: blobs written by
+/// older versions must still decrypt (decryption tries the KEK
+/// first, then this key). Do not change the inputs.
+pub fn machine_key() -> Zeroizing<[u8; 32]> {
+    let machine_id = std::fs::read_to_string("/etc/machine-id").unwrap_or_else(|_| {
+        tracing::warn!(
+            "không đọc được /etc/machine-id — khóa máy dùng hằng số dự phòng, yếu hơn nhiều"
+        );
+        "nicord-fallback-machine".to_string()
+    });
+    let user = real_user_id();
     let mut hasher = Sha256::new();
     hasher.update(b"nicord-machine-key-v1");
     hasher.update(machine_id.trim().as_bytes());
     hasher.update(user.as_bytes());
     let out = hasher.finalize();
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&out[..32]);
     key
+}
+
+/// The OS user identity that goes into the machine key. On Unix
+/// this is the REAL user id from `/proc/self/status` — never the
+/// `USER`/`USERNAME` environment variables, which any process can
+/// spoof (B2-D01). On Windows there is no machine-id file, so the
+/// username + computer name stand in (still weak — the KEK in the
+/// OS keyring is the real protection there); the env fallback on
+/// Unix only runs when `/proc` itself is unreadable, and it warns.
+fn real_user_id() -> String {
+    #[cfg(unix)]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    if let Some(uid) = rest.split_whitespace().next() {
+                        return format!("uid:{uid}");
+                    }
+                }
+            }
+        }
+        tracing::warn!(
+            "không đọc được UID thật từ /proc/self/status — dùng biến môi trường USER làm dự phòng"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".to_string());
+        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_string());
+        return format!("{host}\\{user}");
+    }
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// Encrypt with an explicit 32-byte key. Output: base64(nonce[12]
@@ -70,11 +125,15 @@ pub fn decrypt_with_key(key_bytes: &[u8; 32], blob_b64: &str) -> Result<String, 
 }
 
 /// Encrypt a token with the machine key. Output: base64(nonce[12] || ciphertext).
+/// Last-resort API: prefer `secret_store` (keyring first, KEK-backed
+/// blob second) for user secrets. Kept for decrypting blobs written
+/// by older versions and for values that are not user secrets.
 pub fn encrypt_token(token: &str) -> Result<String, String> {
     encrypt_with_key(&machine_key(), token)
 }
 
-/// Decrypt a token produced by `encrypt_token`.
+/// Decrypt a token produced by `encrypt_token`. Last-resort API:
+/// see `encrypt_token`.
 pub fn decrypt_token(blob_b64: &str) -> Result<String, String> {
     decrypt_with_key(&machine_key(), blob_b64).map_err(|e| {
         if e.contains("giải mã thất bại") {
@@ -85,68 +144,27 @@ pub fn decrypt_token(blob_b64: &str) -> Result<String, String> {
     })
 }
 
-/// HMAC-SHA256 (RFC 2104), implemented over `sha2` because the
-/// project has no `hmac` dependency. Verified against RFC 4231
-/// test vectors in the tests below.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut key_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let hash = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hash);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0u8; BLOCK];
-    let mut opad = [0u8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] = key_block[i] ^ 0x36;
-        opad[i] = key_block[i] ^ 0x5c;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    let mut result = [0u8; 32];
-    result.copy_from_slice(&out);
-    result
-}
-
-/// PBKDF2-HMAC-SHA256 (RFC 2898) with a fixed 32-byte output.
-/// `iterations` must be > 0. Verified against RFC 6070 vectors.
-/// Portable exports use 600,000 iterations (OWASP's recommendation
-/// for PBKDF2-HMAC-SHA256); export/import are infrequent, so the
-/// ~0.2s cost is acceptable.
+/// PBKDF2-HMAC-SHA256 (RFC 2898) via the audited `pbkdf2` crate
+/// (PR-05: the hand-rolled HMAC/PBKDF2 are gone — B2-D12; the
+/// `pbkdf2` crate uses the audited `hmac` crate internally). Returns an
+/// error instead of panicking when `iterations` is 0: in release
+/// builds `panic = "abort"`, so the old `assert!` could kill the
+/// whole app on a hostile import file. Verified against RFC 6070
+/// vectors. Portable exports use 600,000 iterations (OWASP's
+/// recommendation for PBKDF2-HMAC-SHA256); export/import are
+/// infrequent, so the ~0.2s cost is acceptable.
 pub fn pbkdf2_hmac_sha256(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
     out_len: usize,
-) -> Vec<u8> {
-    assert!(iterations > 0, "số vòng lặp PBKDF2 phải > 0");
-    let mut out = Vec::with_capacity(out_len);
-    let mut block_index: u32 = 1;
-    while out.len() < out_len {
-        // U1 = HMAC(password, salt || INT_32_BE(block_index))
-        let mut msg = salt.to_vec();
-        msg.extend_from_slice(&block_index.to_be_bytes());
-        let mut u = hmac_sha256(password, &msg);
-        let mut t = u;
-        for _ in 1..iterations {
-            u = hmac_sha256(password, &u);
-            for i in 0..32 {
-                t[i] ^= u[i];
-            }
-        }
-        out.extend_from_slice(&t);
-        block_index += 1;
+) -> Result<Vec<u8>, String> {
+    if iterations == 0 {
+        return Err("số vòng lặp PBKDF2 phải > 0".to_string());
     }
-    out.truncate(out_len);
-    out
+    let mut out = vec![0u8; out_len];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut out);
+    Ok(out)
 }
 
 /// Random salt for portable exports (16 bytes, base64 in the file).
@@ -185,47 +203,51 @@ mod tests {
     }
 
     #[test]
-    fn hmac_sha256_matches_rfc4231() {
-        // RFC 4231 Test Case 2: key "Jefe", data "what do ya want for
-        // nothing?".
-        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // RFC 4231 Test Case 1: 20 bytes of 0x0b, "Hi There".
-        let mac = hmac_sha256(&[0x0bu8; 20], b"Hi There");
-        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-    }
-
-    #[test]
     fn pbkdf2_matches_rfc6070() {
         // RFC 6070: password "password", salt "salt", 1 iteration.
-        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 1, 32);
+        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 1, 32).unwrap();
         let hex: String = dk.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
         );
         // 2 iterations.
-        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 2, 32);
+        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 2, 32).unwrap();
         let hex: String = dk.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
             "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
         );
         // 4096 iterations.
-        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 4096, 32);
+        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 4096, 32).unwrap();
         let hex: String = dk.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
             "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
         );
+    }
+
+    #[test]
+    fn pbkdf2_rejects_zero_iterations_instead_of_panicking() {
+        // B2-D12: the old `assert!(iterations > 0)` aborted the
+        // whole app in release builds (`panic = "abort"`).
+        let err = pbkdf2_hmac_sha256(b"password", b"salt", 0, 32).unwrap_err();
+        assert!(err.contains("> 0"), "{err}");
+    }
+
+    #[test]
+    fn pbkdf2_multi_block_output_matches_hand_computed() {
+        // 64-byte output spans two PBKDF2 blocks: the first 32
+        // bytes must equal the single-block RFC 6070 vector.
+        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 1, 64).unwrap();
+        assert_eq!(dk.len(), 64);
+        let hex: String = dk[..32].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        // Second block differs from the first (block index 2).
+        assert_ne!(dk[..32], dk[32..]);
     }
 
     #[test]
@@ -239,6 +261,22 @@ mod tests {
     #[test]
     fn mask_shows_last_four_only() {
         assert_eq!(mask_token("abcdefgh"), "****efgh");
+    }
+
+    #[test]
+    fn machine_key_is_deterministic_and_zeroized_on_drop() {
+        // Legacy blobs must keep decrypting: the derivation is
+        // stable across calls in one process (and across restarts
+        // on the same machine/user). The return type is
+        // `Zeroizing<[u8; 32]>`, so the bytes are wiped when the
+        // value drops — enforced by the type, checked here by the
+        // signature, not by reading freed memory.
+        let a = machine_key();
+        let b = machine_key();
+        assert_eq!(&*a, &*b);
+        assert_ne!(&*a, &[0u8; 32]);
+        fn assert_zeroizing(_: &Zeroizing<[u8; 32]>) {}
+        assert_zeroizing(&a);
     }
 
     #[test]

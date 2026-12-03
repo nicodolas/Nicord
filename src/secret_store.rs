@@ -24,6 +24,21 @@
 //! round-trip before committing to the reference; anything it
 //! cannot migrate stays a blob and keeps working.
 //!
+//! Blob key (PR-05, B2-D01): a blob is encrypted with a random
+//! 32-byte KEK held in the OS keyring itself under entry
+//! `"machine-key"` — on Windows that entry lives in Credential
+//! Manager, so it is DPAPI-protected; on macOS/Linux it lives in
+//! the platform store. The KEK is generated once (first blob
+//! operation) and reused afterwards, so blobs stay decryptable.
+//! Only when the keyring itself is unreachable does the blob fall
+//! back to the derived `crypto::machine_key` (machine id + real
+//! UID) — and that fallback warns loudly every time (B2-D11) and
+//! is surfaced in the startup health report, because a derived
+//! key is obfuscation against casual copying, not protection
+//! against a local attacker. Decryption tries the current blob
+//! key first, then the legacy derived key, so blobs written
+//! before the KEK existed keep working.
+//!
 //! A `kr:` reference whose keyring entry cannot be read fails
 //! closed with a clear error: the caller treats it as "no usable
 //! credential" and the user can re-enter the secret (the write
@@ -47,7 +62,12 @@
 //! per engine tick, plus explicit UI actions), so a thread spawn
 //! per operation is negligible.
 
-use crate::crypto::{decrypt_token, encrypt_token};
+use crate::crypto::{
+    decrypt_token, decrypt_with_key, encrypt_token, encrypt_with_key, machine_key,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use rand::RngCore;
+use zeroize::Zeroizing;
 
 /// Keyring service name: every Nicord entry lives under it.
 pub const KEYRING_SERVICE: &str = "Nicord";
@@ -68,6 +88,12 @@ pub fn destination_entry(dest_id: &str) -> String {
 pub fn api_url_entry(node_id: &str) -> String {
     format!("api-url:{node_id}")
 }
+
+/// Keyring entry holding the random machine-blob KEK (base64 of
+/// 32 bytes). See the module docs: blobs are encrypted with this
+/// key when the keyring is reachable, and only fall back to the
+/// derived `crypto::machine_key` when it is not.
+pub const ENTRY_MACHINE_KEK: &str = "machine-key";
 
 /// Prefix marking a stored value as a keyring reference.
 const KEYRING_PREFIX: &str = "kr:";
@@ -181,7 +207,80 @@ pub fn load_secret_with(stored: &str, kr: &dyn Keyring) -> Result<String, String
             .get(entry)
             .map_err(|e| format!("không đọc được secret từ khóa hệ thống: {e}"));
     }
-    decrypt_token(stored)
+    decrypt_machine_blob_with(stored, kr)
+}
+
+/// The key a machine blob is encrypted with: the random KEK from
+/// the OS keyring when reachable, else the derived machine key
+/// (last resort — warns loudly, B2-D01/B2-D11). The returned key
+/// is wiped from RAM when it drops (`Zeroizing`, B2-D13).
+fn blob_key_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
+    if let Ok(b64) = kr.get(ENTRY_MACHINE_KEK) {
+        if let Ok(bytes) = B64.decode(b64.trim()) {
+            if bytes.len() == 32 {
+                let mut key = Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(&bytes);
+                return key;
+            }
+        }
+        tracing::warn!(
+            "mục khóa máy trong khóa hệ thống bị hỏng — tạo khóa mới (blob cũ mã bằng khóa đó sẽ không giải mã được)"
+        );
+    }
+    // No usable KEK yet: generate a fresh random one and try to
+    // keep it in the keyring so later blobs use the same key.
+    let mut key = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(&mut *key);
+    if kr.available() {
+        match kr.set(ENTRY_MACHINE_KEK, &B64.encode(key.as_slice())) {
+            Ok(()) => return key,
+            Err(e) => tracing::warn!(
+                "không lưu được khóa máy vào khóa hệ thống ({e}); secret sẽ mã bằng khóa suy ra từ máy"
+            ),
+        }
+    }
+    // Last resort: the derived key. Warn every time — a blob
+    // encrypted with it is only obfuscation against casual
+    // copying, and the user must know their secret is not in the
+    // OS keyring.
+    tracing::warn!(
+        "secret đang lưu dạng mã hoá theo máy (không dùng khóa hệ thống) — chỉ chống xem qua loa, không chống được process local khác"
+    );
+    *key = *machine_key();
+    key
+}
+
+/// Encrypt a secret into a machine blob with the current blob key
+/// (KEK when the keyring is reachable, derived key otherwise).
+/// This is the only way new blobs should be written; `crypto`
+/// functions encrypt with the derived key directly and are kept
+/// for decrypting blobs from older versions.
+pub fn encrypt_machine_blob(plaintext: &str) -> Result<String, String> {
+    encrypt_machine_blob_with(plaintext, &OsKeyring)
+}
+
+pub fn encrypt_machine_blob_with(plaintext: &str, kr: &dyn Keyring) -> Result<String, String> {
+    encrypt_with_key(&blob_key_with(kr), plaintext)
+}
+
+/// Decrypt a machine blob: tries the current blob key first, then
+/// the legacy derived key, so blobs written before the KEK existed
+/// (or after the KEK entry was lost) still decrypt.
+pub fn decrypt_machine_blob_with(blob_b64: &str, kr: &dyn Keyring) -> Result<String, String> {
+    let key = blob_key_with(kr);
+    match decrypt_with_key(&key, blob_b64) {
+        Ok(plain) => Ok(plain),
+        Err(first_err) => {
+            let legacy = machine_key();
+            if *key != *legacy {
+                // `decrypt_token` is the legacy path (derived key).
+                if let Ok(plain) = decrypt_token(blob_b64) {
+                    return Ok(plain);
+                }
+            }
+            Err(first_err)
+        }
+    }
 }
 
 /// Store a secret under `entry`, returning the value to persist:
@@ -207,8 +306,14 @@ pub fn store_secret_with(entry: &str, plaintext: &str, kr: &dyn Keyring) -> Resu
                 tracing::warn!("ghi khóa thất bại ({e}); dùng bộ nhớ mã hóa theo máy thay thế");
             }
         }
+    } else {
+        // B2-D11: never fall back silently — the user must know
+        // this secret is NOT in the OS keyring.
+        tracing::warn!(
+            "khóa hệ thống không có sẵn — secret '{entry}' sẽ lưu dạng mã hoá theo máy (không dùng khóa hệ thống)"
+        );
     }
-    encrypt_token(plaintext)
+    encrypt_machine_blob_with(plaintext, kr)
 }
 
 /// Remove a stored secret from the keyring, if it is a reference.
@@ -243,7 +348,7 @@ pub fn migrate_secret_with(stored: &str, entry: &str, kr: &dyn Keyring) -> Optio
     if !kr.available() {
         return None;
     }
-    let plain = decrypt_token(stored).ok()?;
+    let plain = decrypt_machine_blob_with(stored, kr).ok()?;
     kr.set(entry, &plain).ok()?;
     if kr.get(entry).ok().as_deref() != Some(plain.as_str()) {
         let _ = kr.delete(entry);
@@ -380,6 +485,62 @@ mod tests {
         let stored = store_secret_with(ENTRY_ACCOUNT_TOKEN, "tok-123", &kr).unwrap();
         assert!(!stored.starts_with(KEYRING_PREFIX));
         assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+    }
+
+    #[test]
+    fn blob_uses_keyring_kek_and_reuses_it() {
+        // B2-D01: with a keyring, blobs are encrypted with a
+        // random KEK held in the keyring — not with the derived
+        // machine key.
+        let kr = MockKeyring::new(false);
+        let stored = store_secret_with(ENTRY_ACCOUNT_TOKEN, "tok-123", &kr).unwrap();
+        assert!(!stored.starts_with(KEYRING_PREFIX));
+        // No keyring: no KEK entry was created.
+        assert!(!kr.contains(ENTRY_MACHINE_KEK));
+        assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+
+        let kr = MockKeyring::new(true);
+        // (store_secret would take the keyring path here, so
+        // exercise the blob path directly.)
+        let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
+        assert!(!stored.starts_with(KEYRING_PREFIX));
+        // The KEK was generated once and stored in the keyring.
+        let kek_b64 = kr.get(ENTRY_MACHINE_KEK).unwrap();
+        let kek = B64.decode(&kek_b64).unwrap();
+        assert_eq!(kek.len(), 32);
+        // A second blob reuses the same KEK (entry unchanged) and
+        // both blobs decrypt.
+        let stored2 = encrypt_machine_blob_with("tok-456", &kr).unwrap();
+        assert_eq!(kr.get(ENTRY_MACHINE_KEK).unwrap(), kek_b64);
+        assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+        assert_eq!(load_secret_with(&stored2, &kr).unwrap(), "tok-456");
+        // The blob is NOT encrypted with the derived key: the
+        // legacy path alone must fail on it.
+        assert!(decrypt_token(&stored).is_err());
+    }
+
+    #[test]
+    fn legacy_derived_key_blob_still_decrypts() {
+        // Blobs written before the KEK existed (encrypted with
+        // the derived machine key) must keep decrypting.
+        let kr = MockKeyring::new(true);
+        let legacy = encrypt_token("old-secret").unwrap();
+        assert_eq!(load_secret_with(&legacy, &kr).unwrap(), "old-secret");
+        // Migration of a legacy blob still works.
+        let migrated = migrate_secret_with(&legacy, ENTRY_LEGACY_WEBHOOK, &kr).unwrap();
+        assert_eq!(migrated, format!("{KEYRING_PREFIX}{ENTRY_LEGACY_WEBHOOK}"));
+        assert_eq!(load_secret_with(&migrated, &kr).unwrap(), "old-secret");
+    }
+
+    #[test]
+    fn corrupted_kek_entry_is_replaced_not_fatal() {
+        let kr = MockKeyring::new(true);
+        kr.set(ENTRY_MACHINE_KEK, "not-valid-base64!!!").unwrap();
+        let stored = encrypt_machine_blob_with("tok-123", &kr).unwrap();
+        assert_eq!(load_secret_with(&stored, &kr).unwrap(), "tok-123");
+        // The entry now holds a fresh valid 32-byte KEK.
+        let kek = B64.decode(kr.get(ENTRY_MACHINE_KEK).unwrap()).unwrap();
+        assert_eq!(kek.len(), 32);
     }
 
     #[test]

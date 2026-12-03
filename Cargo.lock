@@ -2831,6 +2831,7 @@ dependencies = [
  "futures-util",
  "image",
  "keyring",
+ "pbkdf2",
  "rand 0.9.5",
  "rand_chacha",
  "reqwest",
@@ -2845,6 +2846,7 @@ dependencies = [
  "tray-icon",
  "uuid",
  "winreg",
+ "zeroize",
  "zip",
 ]
 

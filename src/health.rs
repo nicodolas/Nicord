@@ -123,6 +123,29 @@ pub fn startup_checks(
         });
     }
 
+    // B2-D11: secrets stored as machine blobs (not in the OS
+    // keyring) must be visible, not silent. A blob only protects
+    // against casual inspection — the user must know to unlock
+    // their platform store and re-save the secret so it moves
+    // into the keyring.
+    let blob_secrets = (!config.encrypted_token.trim().is_empty()
+        && !config.encrypted_token.starts_with("kr:")) as usize
+        + (!config.encrypted_webhook_url.trim().is_empty()
+            && !config.encrypted_webhook_url.starts_with("kr:")) as usize
+        + destinations
+            .iter()
+            .filter(|d| !d.encrypted_url.trim().is_empty() && !d.encrypted_url.starts_with("kr:"))
+            .count();
+    if blob_secrets > 0 {
+        issues.push(HealthIssue {
+            severity: Severity::Warning,
+            message: format!(
+                "Có {blob_secrets} secret đang lưu dạng mã hoá theo máy (không dùng khóa hệ thống) — chỉ chống xem qua loa. Mở khóa hệ thống rồi lưu lại secret để chuyển sang khóa hệ thống."
+            ),
+            target: Some(HealthTarget::Settings),
+        });
+    }
+
     // Enabled scenarios that would fail at send time.
     let mut bad = 0usize;
     for s in scenarios.iter().filter(|s| s.enabled) {
@@ -222,7 +245,7 @@ mod tests {
     #[test]
     fn healthy_setup_is_quiet_except_backup_reminder() {
         let mut d = Destination::new("Kênh A");
-        d.encrypted_url = "blob".to_string();
+        d.encrypted_url = "kr:destination:test".to_string();
         let mut cfg = webhook_config();
         cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
         let mut s = Scenario::new("Kịch bản");
@@ -230,6 +253,27 @@ mod tests {
         s.enabled = true;
         let issues = startup_checks(&cfg, &[d], &[s]);
         assert!(issues.is_empty(), "expected no issues, got: {issues:?}");
+    }
+
+    #[test]
+    fn machine_blob_secrets_warn() {
+        // B2-D11: a secret stored as a machine blob (not a `kr:`
+        // reference) must surface in the health report.
+        let mut d = Destination::new("Kênh A");
+        d.encrypted_url = "AAAA_nonce_and_ciphertext".to_string();
+        let mut cfg = webhook_config();
+        cfg.last_export_at = "2026-11-17T00:00:00Z".to_string();
+        let issues = startup_checks(&cfg, &[d.clone()], &[]);
+        assert!(issues.iter().any(|i| i.severity == Severity::Warning
+            && i.message.contains("mã hoá theo máy")
+            && i.message.contains("không dùng khóa hệ thống")));
+        // The same setup with keyring references stays quiet.
+        d.encrypted_url = "kr:destination:test".to_string();
+        let issues = startup_checks(&cfg, &[d], &[]);
+        assert!(
+            !issues.iter().any(|i| i.message.contains("mã hoá theo máy")),
+            "unexpected blob warning: {issues:?}"
+        );
     }
 
     #[test]

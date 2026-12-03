@@ -37,17 +37,18 @@
 //! silently dropped.
 
 use crate::{
-    crypto::{decrypt_with_key, encrypt_token, encrypt_with_key, pbkdf2_hmac_sha256, random_salt},
+    crypto::{decrypt_with_key, encrypt_with_key, pbkdf2_hmac_sha256, random_salt},
     destination::Destination,
     scenario::Scenario,
     secret_store::{
-        destination_entry, load_secret, store_secret_with, Keyring, OsKeyring, ENTRY_ACCOUNT_TOKEN,
-        ENTRY_LEGACY_WEBHOOK,
+        destination_entry, encrypt_machine_blob, load_secret, store_secret_with, Keyring,
+        OsKeyring, ENTRY_ACCOUNT_TOKEN, ENTRY_LEGACY_WEBHOOK,
     },
     store::{AppConfig, Store, WebhookHealth},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub const EXPORT_FORMAT: &str = "nicord-export";
 pub const EXPORT_VERSION: u32 = 1;
@@ -117,12 +118,18 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
-/// Derive a 32-byte export key from a passphrase + salt.
-fn export_key(passphrase: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
-    let dk = pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, iterations, 32);
-    let mut key = [0u8; 32];
+/// Derive a 32-byte export key from a passphrase + salt. The key
+/// is wiped from RAM when it drops (`Zeroizing`, B2-D13); an
+/// iteration count of 0 is an error, never a panic (B2-D12).
+fn export_key(
+    passphrase: &str,
+    salt: &[u8],
+    iterations: u32,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let dk = pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, iterations, 32)?;
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&dk);
-    key
+    Ok(key)
 }
 
 /// Build an export file from the current state. `passphrase` is
@@ -187,7 +194,7 @@ fn build_export_with_iterations(
         }
         ExportMode::Portable => {
             let salt = random_salt();
-            let key = export_key(passphrase, &salt, iterations);
+            let key = export_key(passphrase, &salt, iterations)?;
             // Decrypt with the machine key, re-encrypt with the
             // export key. A secret that cannot be decrypted locally
             // (e.g. copied from another machine) is exported empty
@@ -444,7 +451,7 @@ fn apply_import_with(
     // comes from the file, bounded to reject denial-of-service
     // values (a hostile file asking for billions of iterations must
     // not hang the app).
-    let portable_key: Option<[u8; 32]> = if file.mode == ExportMode::Portable {
+    let portable_key: Option<Zeroizing<[u8; 32]>> = if file.mode == ExportMode::Portable {
         let secrets = file
             .secrets
             .as_ref()
@@ -464,14 +471,17 @@ fn apply_import_with(
         let salt = B64
             .decode(&secrets.salt_b64)
             .map_err(|_| "file xuất portable có salt không hợp lệ".to_string())?;
-        Some(export_key(passphrase, &salt, secrets.iterations))
+        Some(export_key(passphrase, &salt, secrets.iterations)?)
     } else {
         None
     };
 
     // Secrets decrypted in phase 1, awaiting the phase-3 upgrade:
-    // (keyring entry, plaintext, slot).
-    let mut pending_secrets: Vec<(String, String, SecretSlot)> = Vec::new();
+    // (keyring entry, plaintext, slot). Plaintexts are `Zeroizing`
+    // (B2-D13): phase 3 drains this list, so every plaintext is
+    // wiped from RAM as soon as it has been stored — and on any
+    // early return the drop of the list wipes what is left.
+    let mut pending_secrets: Vec<(String, Zeroizing<String>, SecretSlot)> = Vec::new();
 
     // Phase 1a: config secrets -> plaintext in memory (+ blob forms).
     match file.mode {
@@ -693,9 +703,12 @@ fn apply_import_with(
     // Phase 3: keyring upgrade (portable only; the pending list is
     // empty for other modes). Best-effort: a failure keeps the blob
     // form with a warning — the database already holds valid stored
-    // forms, so this can never fail the import.
-    for (entry, plain, slot) in &pending_secrets {
-        let stored = match store_secret_with(entry, plain, kr) {
+    // forms, so this can never fail the import. The list is
+    // drained, not borrowed: each plaintext is wiped from RAM
+    // (`Zeroizing` drop) as soon as it has been stored, and the
+    // list is empty when the loop ends (B2-D13).
+    for (entry, plain, slot) in pending_secrets.drain(..) {
+        let stored = match store_secret_with(&entry, &plain, kr) {
             Ok(stored) => stored,
             Err(e) => {
                 report.warnings.push(format!(
@@ -708,7 +721,7 @@ fn apply_import_with(
             SecretSlot::ConfigToken => config.encrypted_token = stored,
             SecretSlot::ConfigWebhook => config.encrypted_webhook_url = stored,
             SecretSlot::Destination(id) => {
-                if let Some(d) = imported_dests.iter_mut().find(|d| &d.id == id) {
+                if let Some(d) = imported_dests.iter_mut().find(|d| d.id == id) {
                     d.encrypted_url = stored;
                     if let Err(e) = store.save_destination(d) {
                         report.warnings.push(format!(
@@ -729,23 +742,26 @@ fn apply_import_with(
 
 /// Decrypt a portable-encrypted value to plaintext. Empty input
 /// stays empty. A wrong passphrase fails here with a clear,
-/// secret-free error. Pure: no keyring, no database.
-fn portable_decrypt(blob: &str, key: &[u8; 32], what: &str) -> Result<String, String> {
+/// secret-free error. Pure: no keyring, no database. The plaintext
+/// is `Zeroizing` (B2-D13): it is wiped when the caller drops it.
+fn portable_decrypt(blob: &str, key: &[u8; 32], what: &str) -> Result<Zeroizing<String>, String> {
     if blob.trim().is_empty() {
-        return Ok(String::new());
+        return Ok(Zeroizing::new(String::new()));
     }
     decrypt_with_key(key, blob)
+        .map(Zeroizing::new)
         .map_err(|_| format!("không giải mã được {what} — sai mật khẩu hoặc file xuất bị hỏng"))
 }
 
 /// Blob form of a plaintext secret: empty stays empty, else a
 /// machine-encrypted blob (always a valid stored form; the phase-3
 /// upgrade replaces it with a keyring reference when available).
+/// Blobs use the KEK-backed machine encryption (B2-D01).
 fn blob_form(plain: &str) -> Result<String, String> {
     if plain.is_empty() {
         Ok(String::new())
     } else {
-        encrypt_token(plain)
+        encrypt_machine_blob(plain)
     }
 }
 
