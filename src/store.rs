@@ -470,7 +470,10 @@ impl Store {
     }
 
     /// Open a throwaway in-memory store (used by tests).
-    #[cfg(test)]
+    /// A plain `pub` fn, not `#[cfg(test)]`: integration tests in
+    /// `tests/` link the library built without `cfg(test)`, so a
+    /// test-gated constructor would be invisible to them. Production
+    /// code never calls this (it uses `Store::open`).
     pub fn open_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         conn.execute_batch(

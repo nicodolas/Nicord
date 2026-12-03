@@ -71,6 +71,20 @@ impl WebhookUrl {
 /// No `url` crate is used (it is not a dependency): the checks below
 /// are deliberately explicit and covered by unit tests.
 pub fn parse_webhook_url(raw: &str) -> Result<WebhookUrl, String> {
+    parse_webhook_url_inner(raw, true)
+}
+
+/// Test-only parse: same shape checks as [`parse_webhook_url`], but
+/// any host is accepted and plain `http://127.0.0.1` / `localhost`
+/// (the mock server) is allowed. Used only by
+/// [`WebhookClient::new_for_test`]; production code must never call
+/// this — a webhook URL that does not point at Discord would send
+/// message content to a stranger.
+pub fn parse_webhook_url_for_test(raw: &str) -> Result<WebhookUrl, String> {
+    parse_webhook_url_inner(raw, false)
+}
+
+fn parse_webhook_url_inner(raw: &str, enforce_discord_host: bool) -> Result<WebhookUrl, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("webhook URL đang trống".into());
@@ -88,27 +102,44 @@ pub fn parse_webhook_url(raw: &str) -> Result<WebhookUrl, String> {
     // `s[..8]` panics when byte 8 falls inside a multi-byte char
     // (e.g. pasted "€€€€..."). The prefix is pure ASCII, so byte
     // comparison is exact, and slicing at 8 is safe once it matched.
-    let prefix_ok = s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"https://");
-    if !prefix_ok {
-        return Err("webhook URL phải bắt đầu bằng https://discord.com/api/webhooks/".into());
-    }
-    let rest = &s[8..];
+    // Test mode additionally accepts plain `http://`, but only for a
+    // loopback host (the mock server) — see the check below.
+    let (scheme, scheme_len): (&str, usize) =
+        if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+            ("https", 8)
+        } else if !enforce_discord_host
+            && s.len() >= 7
+            && s.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+        {
+            ("http", 7)
+        } else {
+            return Err("webhook URL phải bắt đầu bằng https://discord.com/api/webhooks/".into());
+        };
+    let rest = &s[scheme_len..];
     let slash = rest
         .find('/')
         .ok_or("webhook URL phải bắt đầu bằng https://discord.com/api/webhooks/")?;
     let host_raw = &rest[..slash];
     let path_and_query = &rest[slash..];
-    // Reject userinfo / ports / query-in-host tricks outright.
-    if host_raw.is_empty()
-        || host_raw.contains('@')
-        || host_raw.contains(':')
-        || host_raw.contains('?')
-    {
+    // Reject userinfo / query-in-host tricks outright. Ports are
+    // rejected in production (Discord webhooks never carry one);
+    // test mode allows a port so the mock server can listen on
+    // 127.0.0.1:0.
+    if host_raw.is_empty() || host_raw.contains('@') || host_raw.contains('?') {
         return Err("host của webhook URL phải là discord.com".into());
     }
-    let host = host_raw.to_ascii_lowercase();
-    if host != "discord.com" && host != "discordapp.com" {
+    if enforce_discord_host && host_raw.contains(':') {
         return Err("host của webhook URL phải là discord.com".into());
+    }
+    // Split an optional :port (test mode only) before the host check.
+    let host_port: Vec<&str> = host_raw.split(':').collect();
+    let host = host_port[0].to_ascii_lowercase();
+    if enforce_discord_host {
+        if host != "discord.com" && host != "discordapp.com" {
+            return Err("host của webhook URL phải là discord.com".into());
+        }
+    } else if scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return Err("webhook URL test chỉ cho phép http tới máy cục bộ".into());
     }
     // Path: ignore any query string (we rebuild ?wait=true ourselves).
     let path = path_and_query.split('?').next().unwrap_or("");
@@ -128,7 +159,11 @@ pub fn parse_webhook_url(raw: &str) -> Result<WebhookUrl, String> {
     if token.is_empty() {
         return Err("webhook URL thiếu token".into());
     }
-    let base_url = format!("https://{host}/api/webhooks/{id}/{token}");
+    // Rebuild from the parsed parts (never echo the raw input):
+    // production always rebuilds as https://discord.com(...);
+    // test mode keeps the actual scheme/host:port of the mock URL.
+    let url_host = host_raw.to_ascii_lowercase();
+    let base_url = format!("{scheme}://{url_host}/api/webhooks/{id}/{token}");
     let execute_url = format!("{base_url}?wait=true");
     let token_tail: String = token
         .chars()
@@ -207,6 +242,20 @@ impl WebhookClient {
             avatar_url_override: String::new(),
             thread_id: String::new(),
         })
+    }
+
+    /// Test-only constructor: builds a client from a raw webhook URL
+    /// that may point at the local mock server (`http://127.0.0.1:…`)
+    /// instead of `discord.com` — see [`parse_webhook_url_for_test`].
+    /// Returns `None` when the URL shape is invalid or the HTTP
+    /// client cannot be built. Production code must never call this:
+    /// it exists so integration tests can exercise the webhook send
+    /// path without touching the real Discord API. (It is a plain
+    /// `pub` fn rather than `#[cfg(test)]` because integration tests
+    /// in `tests/` link the library built without `cfg(test)`.)
+    pub fn new_for_test(raw_url: &str, username_override: &str) -> Option<Self> {
+        let url = parse_webhook_url_for_test(raw_url).ok()?;
+        Self::new(url, username_override)
     }
 
     pub fn with_avatar_url(mut self, url: &str) -> Self {

@@ -1,0 +1,5 @@
+# proptest regression seeds live here. When a property test fails,
+# proptest writes the failing case to a file in this directory —
+# commit that file so the next run replays the exact failing case.
+# This directory starts empty (Phase 0): the file exists only so
+# git tracks the directory.

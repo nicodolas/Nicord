@@ -285,6 +285,10 @@ impl std::error::Error for DiscordError {}
 pub struct DiscordClient {
     token: String,
     http: Client,
+    /// Base URL for every Discord REST call. Production is
+    /// [`DISCORD_API`]; tests point it at a local mock server via
+    /// [`DiscordClient::new_with_base_url`].
+    base_url: String,
 }
 
 impl std::fmt::Debug for DiscordClient {
@@ -293,6 +297,7 @@ impl std::fmt::Debug for DiscordClient {
         // (MessageSender's derived Debug uses this impl.)
         f.debug_struct("DiscordClient")
             .field("token", &"<redacted>")
+            .field("base_url", &self.base_url)
             .field("http", &self.http)
             .finish()
     }
@@ -304,6 +309,16 @@ impl DiscordClient {
     /// unusable instead of crashing. The build used to `expect`,
     /// which panicked on the engine thread.
     pub fn new(token: &str) -> Option<Self> {
+        Self::new_with_base_url(token, DISCORD_API)
+    }
+
+    /// Same as [`DiscordClient::new`], but every request goes to
+    /// `base_url` instead of `https://discord.com/api/v10`.
+    /// Test-only in practice (integration tests point it at the
+    /// mock HTTP server); production code always uses `new`.
+    /// A trailing `/` on `base_url` is stripped so paths join
+    /// cleanly.
+    pub fn new_with_base_url(token: &str, base_url: &str) -> Option<Self> {
         let http = Client::builder()
             .user_agent("Nicord/0.1.0 (personal use)")
             .timeout(std::time::Duration::from_secs(30))
@@ -312,7 +327,13 @@ impl DiscordClient {
         Some(Self {
             token: token.to_string(),
             http,
+            base_url: base_url.trim_end_matches('/').to_string(),
         })
+    }
+
+    /// Absolute URL for a REST path under [`Self::base_url`].
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
     }
 
     fn auth_header(&self) -> String {
@@ -332,7 +353,7 @@ impl DiscordClient {
     pub async fn get_channel(&self, channel_id: &str) -> Result<Channel, DiscordError> {
         let resp = self
             .http
-            .get(channel_url(channel_id))
+            .get(self.url(&format!("/channels/{channel_id}")))
             .header("Authorization", self.auth_header())
             .send()
             .await
@@ -357,7 +378,9 @@ impl DiscordClient {
     ) -> Result<Vec<SlashCommandInfo>, DiscordError> {
         let url = format!(
             "{}?query={}&limit=10",
-            app_commands_search_url(channel_id),
+            self.url(&format!(
+                "/channels/{channel_id}/application-commands/search"
+            )),
             urlencoding(query)
         );
         let resp = self
@@ -385,7 +408,7 @@ impl DiscordClient {
     pub async fn invoke_interaction(&self, payload: serde_json::Value) -> Result<(), DiscordError> {
         let resp = self
             .http
-            .post(interactions_url())
+            .post(self.url("/interactions"))
             .header("Authorization", self.auth_header())
             .json(&payload)
             .send()
@@ -408,7 +431,7 @@ impl DiscordClient {
         poll: Option<&crate::poll::Poll>,
         nonce: &str,
     ) -> Result<SentMessage, DiscordError> {
-        let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
+        let url = self.url(&format!("/channels/{channel_id}/messages"));
         let body = SendMessageBody {
             content: content.to_string(),
             embeds: if embeds.is_empty() {
@@ -455,7 +478,7 @@ impl DiscordClient {
         files: &[AttachedFile],
         nonce: &str,
     ) -> Result<SentMessage, DiscordError> {
-        let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
+        let url = self.url(&format!("/channels/{channel_id}/messages"));
         let body = SendMessageBody {
             content: content.to_string(),
             embeds: if embeds.is_empty() {
@@ -513,7 +536,7 @@ impl DiscordClient {
                 "tin nhắn dài hơn giới hạn 2000 ký tự của Discord".into(),
             ));
         }
-        let url = format!("{DISCORD_API}/channels/{channel_id}/messages/{id}");
+        let url = self.url(&format!("/channels/{channel_id}/messages/{id}"));
         let body = SendMessageBody {
             content: content.to_string(),
             embeds: if embeds.is_empty() {
@@ -545,7 +568,7 @@ impl DiscordClient {
     pub async fn send_typing(&self, channel_id: &str) -> Result<(), DiscordError> {
         let resp = self
             .http
-            .post(typing_url(channel_id))
+            .post(self.url(&format!("/channels/{channel_id}/typing")))
             .header("Authorization", self.auth_header())
             .send()
             .await
@@ -565,7 +588,7 @@ impl DiscordClient {
     ) -> Result<(), DiscordError> {
         let resp = self
             .http
-            .delete(delete_url(channel_id, message_id))
+            .delete(self.url(&format!("/channels/{channel_id}/messages/{message_id}")))
             .header("Authorization", self.auth_header())
             .send()
             .await
@@ -579,7 +602,7 @@ impl DiscordClient {
     pub async fn get_me(&self) -> Result<serde_json::Value, DiscordError> {
         let resp = self
             .http
-            .get(format!("{DISCORD_API}/users/@me"))
+            .get(self.url("/users/@me"))
             .header("Authorization", self.auth_header())
             .send()
             .await
@@ -605,7 +628,7 @@ impl DiscordClient {
     pub async fn list_guilds(&self) -> Result<Vec<Guild>, DiscordError> {
         let resp = self
             .http
-            .get(format!("{DISCORD_API}/users/@me/guilds?limit=100"))
+            .get(self.url("/users/@me/guilds?limit=100"))
             .header("Authorization", self.auth_header())
             .send()
             .await
@@ -623,7 +646,7 @@ impl DiscordClient {
     pub async fn list_channels(&self, guild_id: &str) -> Result<Vec<Channel>, DiscordError> {
         let resp = self
             .http
-            .get(format!("{DISCORD_API}/guilds/{guild_id}/channels"))
+            .get(self.url(&format!("/guilds/{guild_id}/channels")))
             .header("Authorization", self.auth_header())
             .send()
             .await
