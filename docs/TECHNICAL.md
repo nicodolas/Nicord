@@ -315,10 +315,11 @@ server name fetched once at engine start (`get_me` + `list_guilds`).
   entry lives in Credential Manager, so it is DPAPI-protected),
   generated once on first use and reused afterwards. Only when
   the keyring itself is unreachable does a blob fall back to a
-  key derived from the machine ID + real OS user id (never the
-  `USER`/`USERNAME` environment variables, which can be
-  spoofed) — and that fallback logs a loud warning every time
-  and is surfaced in the startup health report. The derived key
+  key derived from the machine ID + the real OS user id — the real
+  UID from `/proc/self/status` on Unix (the `USER`/`USERNAME` env
+  vars are only a last resort when `/proc` is unreadable), username
+  + computer name on Windows — and that fallback logs a loud
+  warning every time and is surfaced in the startup health report. The derived key
   changed in PR-05 (it used to hash `USER`/`USERNAME`);
   decryption tries the KEK first, then the current derived key,
   then the pre-PR-05 derived key, so blobs written by older
