@@ -229,7 +229,13 @@ impl Keyring for OsKeyring {
 
     fn set(&self, entry: &str, secret: &str) -> Result<(), String> {
         let entry = entry.to_string();
-        let secret = secret.to_string();
+        // The worker thread gets its own copy of the secret, so
+        // that copy is a `Zeroizing<String>`: an ordinary `String`
+        // would be dropped without wiping and leave the plaintext
+        // in freed heap memory (T2-PR9-03). The caller's buffer is
+        // already wiped by its own `Zeroizing`; this covers the
+        // clone the thread boundary forces us to make.
+        let secret = Zeroizing::new(secret.to_string());
         on_keyring_thread(move || {
             let e = keyring::Entry::new(KEYRING_SERVICE, &entry).map_err(|e| e.to_string())?;
             e.set_password(&secret).map_err(|e| e.to_string())
