@@ -406,10 +406,13 @@ pub fn machine_kek_available() -> bool {
 
 pub fn machine_kek_available_with(kr: &dyn Keyring) -> bool {
     match kr.get(ENTRY_MACHINE_KEK) {
-        Ok(b64) => B64
-            .decode(b64.trim())
-            .map(|bytes| bytes.len() == 32)
-            .unwrap_or(false),
+        Ok(b64) => {
+            let b64 = Zeroizing::new(b64);
+            B64.decode(b64.trim())
+                .map(Zeroizing::new)
+                .map(|bytes| bytes.len() == 32)
+                .unwrap_or(false)
+        }
         Err(_) => false,
     }
 }
