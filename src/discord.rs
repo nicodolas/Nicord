@@ -101,6 +101,12 @@ pub struct SendMessageBody {
     /// `send_message_with_retry`. `None` omits the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    /// Follow-up/pr02-review, T-PR2-02: a bare `nonce` alone does
+    /// not enable Discord's dedup path — `enforce_nonce: true` is
+    /// what turns it on. Set whenever a create-message body carries
+    /// a nonce; omitted otherwise (edits carry no nonce).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforce_nonce: Option<bool>,
 }
 
 /// The `allowed_mentions` object of a Discord message: which
@@ -418,6 +424,10 @@ impl DiscordClient {
             } else {
                 Some(nonce.to_string())
             },
+            // Follow-up/pr02-review, T-PR2-02: enforce the nonce
+            // whenever one is carried, or Discord may accept a
+            // retry as a new message.
+            enforce_nonce: if nonce.is_empty() { None } else { Some(true) },
         };
         let resp = self
             .http
@@ -461,6 +471,9 @@ impl DiscordClient {
             } else {
                 Some(nonce.to_string())
             },
+            // Follow-up/pr02-review, T-PR2-02: same struct as the
+            // JSON body, so the same rule applies to multipart.
+            enforce_nonce: if nonce.is_empty() { None } else { Some(true) },
         };
         let payload_json =
             serde_json::to_string(&body).map_err(|e| DiscordError::Other(e.to_string()))?;
@@ -513,6 +526,7 @@ impl DiscordClient {
             poll: None,
             // Edits are idempotent by message id; no nonce.
             nonce: None,
+            enforce_nonce: None,
         };
         let resp = self
             .http
@@ -1142,10 +1156,12 @@ mod tests {
     }
 
     #[test]
-    fn nonce_is_a_unique_decimal_snowflake() {
+    fn nonce_is_a_decimal_snowflake() {
+        // Follow-up/pr02-review, T-PR2-04: only deterministic
+        // format checks — two nonces in the same millisecond can
+        // share a 22-bit suffix, so `assert_ne!` on two fresh
+        // nonces is a probabilistic assertion that can fail.
         let a = make_nonce();
-        let b = make_nonce();
-        assert_ne!(a, b);
         assert!(
             a.chars().all(|c| c.is_ascii_digit()),
             "nonce is decimal: {a}"
@@ -1266,11 +1282,13 @@ mod tests {
             flags: opts.flags(),
             poll: None,
             nonce: None,
+            enforce_nonce: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["allowed_mentions"]["parse"][0], "users");
         assert!(json.get("flags").is_none());
         assert!(json.get("embeds").is_none());
+        assert!(json.get("enforce_nonce").is_none());
         let opts = SendOptions {
             allow_mass_mentions: true,
             silent: false,
@@ -1282,9 +1300,11 @@ mod tests {
             flags: opts.flags(),
             poll: None,
             nonce: None,
+            enforce_nonce: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("allowed_mentions").is_none());
+        assert!(json.get("enforce_nonce").is_none());
     }
 
     #[test]
@@ -1302,6 +1322,7 @@ mod tests {
             flags: None,
             poll: Some(poll.to_json()),
             nonce: None,
+            enforce_nonce: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["poll"]["question"]["text"], "Q?");
@@ -1313,6 +1334,10 @@ mod tests {
         // PR-02 (B1-D03): a retry must carry the same nonce as the
         // first attempt, so Discord can dedupe a message it already
         // accepted. The field is omitted entirely when unset.
+        // Follow-up/pr02-review, T-PR2-02: `enforce_nonce` rides
+        // with the nonce — a bare nonce does not enable dedup.
+        // T-PR2-04: no probabilistic `assert_ne!` on two fresh
+        // nonces (a shared 22-bit suffix can collide).
         let body = SendMessageBody {
             content: "hi".to_string(),
             embeds: None,
@@ -1320,9 +1345,11 @@ mod tests {
             flags: None,
             poll: None,
             nonce: Some("123456789012345678".to_string()),
+            enforce_nonce: Some(true),
         };
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["nonce"], "123456789012345678");
+        assert_eq!(json["enforce_nonce"], true);
         let body = SendMessageBody {
             content: "hi".to_string(),
             embeds: None,
@@ -1330,10 +1357,10 @@ mod tests {
             flags: None,
             poll: None,
             nonce: None,
+            enforce_nonce: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("nonce").is_none());
-        // Nonces are unique per logical send.
-        assert_ne!(make_nonce(), make_nonce());
+        assert!(json.get("enforce_nonce").is_none());
     }
 }
