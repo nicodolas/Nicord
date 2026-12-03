@@ -31,7 +31,7 @@
 //! the platform store. The KEK is generated once (first blob
 //! encryption — reads never generate one, T2-PR9-07) and reused
 //! afterwards, so blobs stay decryptable.
-//! Only when the keyring itself is unreachable does the blob fall
+//! When the keyring is unavailable or a write fails, the blob falls
 //! back to the derived `crypto::machine_key` (machine id + real
 //! UID) — and that fallback warns loudly every time (B2-D11) and
 //! is surfaced in the startup health report, because a derived

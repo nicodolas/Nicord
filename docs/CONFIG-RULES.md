@@ -120,7 +120,8 @@ backup is written first. See `backup.rs` for the exact rules.
 - Local storage goes through `secret_store`: the OS keyring first
   (Windows Credential Manager, macOS Keychain, Linux Secret
   Service), falling back to the machine-tied key
-  (`crypto::machine_key`) when the keyring is unavailable. The
+  (`crypto::machine_key`) when the keyring is unavailable or a
+  write fails. The
   machine key is obfuscation against casual copying, not a
   keyring — see `TECHNICAL.md` for the honest wording. Do not
   claim otherwise. A new secret MUST be stored via

@@ -6,7 +6,7 @@
 //! fallback blob key is a random KEK held in the OS keyring when
 //! available (see `secret_store::blob_key_with`); `machine_key`
 //! below is only the last-resort derivation for when the keyring
-//! itself is unreachable. Use `encrypt_token`/`decrypt_token`
+//! is unavailable or a write fails. Use `encrypt_token`/`decrypt_token`
 //! directly only for the fallback path and for values that are not
 //! user secrets.
 
@@ -25,9 +25,9 @@ use zeroize::Zeroizing;
 /// The key never leaves this machine.
 ///
 /// This is the LAST RESORT key (B2-D01): `secret_store` prefers a
-/// random KEK held in the OS keyring (see `machine blob` there),
+/// random KEK held in the OS keyring (see `secret_store::blob_key_with` there),
 /// and only falls back to this derivation when the keyring is
-/// unavailable. The derivation is deliberately weak — the machine
+/// unavailable or a write fails. The derivation is deliberately weak — the machine
 /// id is world-readable and the user id is public — so a blob
 /// encrypted with it is obfuscation against casual copying, never
 /// confidentiality against a local attacker. Callers that encrypt
@@ -53,10 +53,12 @@ pub fn machine_key() -> Zeroizing<[u8; 32]> {
     hasher.update(machine_id.trim().as_bytes());
     hasher.update(user.as_bytes());
     // T2-PR9-04: the digest IS the key — `finalize_into` writes
-    // it straight into the zeroizing buffer, so no plain
-    // `GenericArray` copy of the digest ever exists to be dropped
+    // it straight into the zeroizing buffer, so the caller never
+    // holds a plain `GenericArray` copy of the digest to be dropped
     // unwiped (`Zeroizing` cannot wrap a `GenericArray`: it lacks
-    // `DefaultIsZeroes`).
+    // `DefaultIsZeroes`). A3-PR9-02: that only removes the
+    // caller-side copy — the hasher's own internal state still
+    // holds the digest and is dropped without wiping.
     let mut key = Zeroizing::new([0u8; 32]);
     hasher.finalize_into(GenericArray::from_mut_slice(&mut *key));
     key
