@@ -75,8 +75,11 @@ pub fn parse_webhook_url(raw: &str) -> Result<WebhookUrl, String> {
 }
 
 /// Test-only parse: same shape checks as [`parse_webhook_url`], but
-/// any host is accepted and plain `http://127.0.0.1` / `localhost`
-/// (the mock server) is allowed. Used only by
+/// the host must be loopback (`127.0.0.1`, `localhost`, `[::1]`,
+/// with an optional port) for either scheme — the mock server only
+/// (A2-PR10-01: an `https://` URL to any host used to pass here,
+/// which would let a caller send the webhook token and message
+/// content to a stranger). Used only by
 /// [`WebhookClient::new_for_test`]; production code must never call
 /// this — a webhook URL that does not point at Discord would send
 /// message content to a stranger.
@@ -102,8 +105,9 @@ fn parse_webhook_url_inner(raw: &str, enforce_discord_host: bool) -> Result<Webh
     // `s[..8]` panics when byte 8 falls inside a multi-byte char
     // (e.g. pasted "€€€€..."). The prefix is pure ASCII, so byte
     // comparison is exact, and slicing at 8 is safe once it matched.
-    // Test mode additionally accepts plain `http://`, but only for a
-    // loopback host (the mock server) — see the check below.
+    // Test mode additionally accepts plain `http://`; either scheme
+    // is restricted to a loopback host (the mock server) — see the
+    // check below (A2-PR10-01).
     let (scheme, scheme_len): (&str, usize) =
         if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
             ("https", 8)
@@ -132,14 +136,26 @@ fn parse_webhook_url_inner(raw: &str, enforce_discord_host: bool) -> Result<Webh
         return Err("host của webhook URL phải là discord.com".into());
     }
     // Split an optional :port (test mode only) before the host check.
-    let host_port: Vec<&str> = host_raw.split(':').collect();
-    let host = host_port[0].to_ascii_lowercase();
+    // IPv6 literals keep their brackets: `[::1]:8080` splits after
+    // the closing `]` so the host stays `[::1]` — a plain
+    // `split(':')` cuts the literal at its first colon and yields
+    // `[`, which could never match the allowance below (A2-PR10-05).
+    let host = if let Some(bracketed) = host_raw.strip_prefix('[') {
+        match bracketed.find(']') {
+            Some(end) => format!("[{}]", &bracketed[..end]),
+            // Unbalanced bracket: no valid host; the check below rejects it.
+            None => host_raw.to_string(),
+        }
+    } else {
+        host_raw.split(':').next().unwrap_or("").to_string()
+    }
+    .to_ascii_lowercase();
     if enforce_discord_host {
         if host != "discord.com" && host != "discordapp.com" {
             return Err("host của webhook URL phải là discord.com".into());
         }
-    } else if scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
-        return Err("webhook URL test chỉ cho phép http tới máy cục bộ".into());
+    } else if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return Err("webhook URL test chỉ cho phép tới máy cục bộ".into());
     }
     // Path: ignore any query string (we rebuild ?wait=true ourselves).
     let path = path_and_query.split('?').next().unwrap_or("");
@@ -712,6 +728,52 @@ mod tests {
         assert!(parse_webhook_url("https://discord.com@evil.com/api/webhooks/1/tok").is_err());
         assert!(parse_webhook_url("https://discord.com:8443/api/webhooks/1/tok").is_err());
         assert!(parse_webhook_url("https://evil.com/api/webhooks/1/tok").is_err());
+    }
+
+    #[test]
+    fn parse_for_test_rejects_https_to_any_host() {
+        // A2-PR10-01: the test parser used to restrict only `http`
+        // URLs to loopback, so `https://` to any host passed — a
+        // caller could send the webhook token to a stranger.
+        assert!(parse_webhook_url_for_test("https://evil.com/api/webhooks/1/tok").is_err());
+        assert!(
+            parse_webhook_url_for_test("https://discord.com/api/webhooks/1/tok").is_err(),
+            "test mode is loopback-only, even for discord.com"
+        );
+        assert!(
+            parse_webhook_url_for_test("https://127.0.0.1.evil.com/api/webhooks/1/tok").is_err()
+        );
+    }
+
+    #[test]
+    fn parse_for_test_accepts_loopback_both_schemes() {
+        // Loopback is allowed with an optional port, either scheme.
+        let u = parse_webhook_url_for_test("http://127.0.0.1:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "127.0.0.1");
+        assert_eq!(u.id, "42");
+        let u =
+            parse_webhook_url_for_test("https://127.0.0.1:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "127.0.0.1");
+        let u = parse_webhook_url_for_test("http://localhost:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "localhost");
+    }
+
+    #[test]
+    fn parse_for_test_accepts_ipv6_loopback() {
+        // A2-PR10-05: `split(':')` cut `[::1]` to `[`, so the
+        // allowance could never match and IPv6 loopback was always
+        // rejected.
+        let u = parse_webhook_url_for_test("http://[::1]:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "[::1]");
+        assert_eq!(u.id, "42");
+        let u = parse_webhook_url_for_test("http://[::1]/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "[::1]");
+        let u = parse_webhook_url_for_test("https://[::1]:8080/api/webhooks/42/tok123").unwrap();
+        assert_eq!(u.host, "[::1]");
+        // A non-loopback IPv6 literal is still rejected.
+        assert!(
+            parse_webhook_url_for_test("http://[2001:db8::1]:8080/api/webhooks/42/tok123").is_err()
+        );
     }
 
     #[test]
