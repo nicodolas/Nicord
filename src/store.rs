@@ -712,6 +712,25 @@ impl Store {
             .ok()
     }
 
+    /// Read back the nonce stored with an intent
+    /// (follow-up/pr02-review, T-PR2-01): `claim_send_intent`
+    /// uses INSERT OR IGNORE, so a re-claim that finds the row
+    /// already there keeps the FIRST nonce — the caller must use
+    /// the stored value, not the fresh candidate it generated, or
+    /// a retry of the same due run would carry a new nonce Discord
+    /// cannot dedupe against the first attempt.
+    pub fn send_intent_nonce(&self, id: &str) -> Option<String> {
+        self.db
+            .lock()
+            .ok()?
+            .query_row(
+                "SELECT nonce FROM send_intents WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+    }
+
     /// Release an `in_flight` intent so the same due run may be
     /// claimed again on a later tick. Used when a run is deferred
     /// or fails before any message was accepted: the run is
@@ -1889,6 +1908,30 @@ mod tests {
         // ... and the first completion is untouched.
         assert_eq!(store.send_intent_status(id).as_deref(), Some("done"));
         assert_eq!(store.get_counter("day"), 2);
+    }
+
+    #[test]
+    fn send_intent_nonce_reads_back_first_nonce() {
+        // Follow-up/pr02-review, T-PR2-01: the nonce a retry
+        // carries is the one stored with the intent — a re-claim
+        // that hits the existing row (INSERT OR IGNORE) must keep
+        // the first nonce, not the fresh candidate.
+        let store = Store::open_memory().unwrap();
+        let due = "2026-12-02T00:00:00+00:00";
+        let id = "scen-1@2026-12-02T00:00:00+00:00";
+        assert!(store.send_intent_nonce(id).is_none());
+        assert!(store
+            .claim_send_intent(id, "scen-1", due, "nonce-1")
+            .unwrap());
+        assert_eq!(store.send_intent_nonce(id).as_deref(), Some("nonce-1"));
+        // Second claim is ignored — the stored nonce is unchanged.
+        assert!(!store
+            .claim_send_intent(id, "scen-1", due, "nonce-2")
+            .unwrap());
+        assert_eq!(store.send_intent_nonce(id).as_deref(), Some("nonce-1"));
+        // Release drops the row (and its nonce) with it.
+        store.release_send_intent(id).unwrap();
+        assert!(store.send_intent_nonce(id).is_none());
     }
 
     #[test]

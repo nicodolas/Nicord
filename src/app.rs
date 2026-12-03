@@ -975,6 +975,7 @@ impl NicordApp {
                     &username,
                     &server_name,
                     true,
+                    &crate::discord::make_nonce(),
                 )) {
                     Ok(outcome) => sent_ids.push(outcome.message_id),
                     Err(e) => failures.push(format!(
@@ -1381,6 +1382,7 @@ impl NicordApp {
                 &username,
                 &server_name,
                 true,
+                &crate::discord::make_nonce(),
             ));
             if let Ok(mut s) = status.lock() {
                 *s = match result {
@@ -6350,8 +6352,15 @@ impl NicordApp {
                     return;
                 }
             };
-            let result =
-                rt.block_on(engine.send_once(&scenario, &sender, Some(&dest), &username, "", true));
+            let result = rt.block_on(engine.send_once(
+                &scenario,
+                &sender,
+                Some(&dest),
+                &username,
+                "",
+                true,
+                &crate::discord::make_nonce(),
+            ));
             if result.is_ok() {
                 crate::notify::play(crate::notify::SoundEvent::SendSuccess);
             } else {

@@ -303,21 +303,56 @@ fn is_hard_broadcast_error(e: &str) -> bool {
     !(e.starts_with("defer:") || e.starts_with("skip:") || e.starts_with("invalid scenario:"))
 }
 
-/// Demote a "defer:" error to a hard error once earlier commands
-/// already ran in this firing: retrying the firing would re-run
-/// them. With nothing run yet, the "defer:" passes through so the
-/// run retries later as before (see `Engine::send_commands`).
+/// Derive a distinct, stable nonce for one command node from the
+/// firing's intent nonce: the intent nonce identifies the due run,
+/// the node index identifies the logical send within it. Two distinct
+/// commands in one firing go to the same channel and must never share
+/// a nonce, or Discord's dedup would treat the second as a retry of
+/// the first; and a re-fire of the same run must reuse the same
+/// per-node nonce, so a retried node is still deduped against its
+/// own first attempt. `make_nonce()` values are decimal snowflakes,
+/// so adding the small index keeps a valid decimal nonce.
+fn command_node_nonce(intent_nonce: &str, node_index: usize) -> String {
+    match intent_nonce.parse::<u64>() {
+        Ok(base) => (base.saturating_add(node_index as u64)).to_string(),
+        // Cannot happen: the intent nonce always comes from
+        // `make_nonce()` (or a fresh one for manual sends).
+        Err(_) => intent_nonce.to_string(),
+    }
+}
+
+/// Make an error after a partial run non-retryable: once earlier
+/// commands already ran in this firing, the run must be consumed,
+/// never re-fired, or the next tick would send those commands
+/// again. The error becomes `uncertain:` — the run loop's
+/// consuming outcome for "something may already have gone out"
+/// (it marks the intent uncertain and advances past the run).
+/// A bare hard error is NOT enough: the `Failed` branch releases
+/// the intent and the next tick re-fires the same due run. With
+/// nothing run yet, the error passes through so the run retries
+/// later as before (see `Engine::send_commands`). Errors that
+/// already consume the run (`uncertain:`, `skip:`,
+/// `invalid scenario:`) pass through unchanged.
 fn demote_defer_after_partial(ran: usize, e: String) -> String {
     if ran == 0 {
         return e;
     }
-    match e.strip_prefix("defer:") {
-        Some(rest) => format!(
-            "đã chạy {ran} lệnh rồi, lệnh tiếp theo bị hoãn nên không chạy lại được: {}",
-            rest.trim()
-        ),
-        None => e,
+    if e.starts_with("uncertain:") || e.starts_with("skip:") || e.starts_with("invalid scenario:") {
+        return e;
     }
+    // Follow-up/pr02-review, T-PR2-05: ANY error after commands
+    // already ran — a `defer:`, an Emergency Stop on the next
+    // command, a hard failure — is non-retryable. (The auto-break
+    // interruption itself is already warn-only since PR-02; the
+    // real trigger is the next command failing the Emergency Stop
+    // check.)
+    let detail = e
+        .strip_prefix("defer:")
+        .map(str::trim)
+        .unwrap_or(e.as_str());
+    format!(
+        "uncertain: đã chạy {ran} lệnh rồi, lệnh tiếp theo lỗi nên không chạy lại được: {detail}"
+    )
 }
 
 /// Fold per-target results into one outcome. Precedence: any
@@ -913,6 +948,11 @@ impl Engine {
         Ok(out)
     }
 
+    /// `nonce` is the Discord-format nonce for this logical send:
+    /// the stored intent nonce for scheduled runs (T-PR2-01), so
+    /// every retry of the same due run reuses it, or a fresh nonce
+    /// for manual/test sends.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_once(
         &self,
         scenario: &Scenario,
@@ -921,6 +961,7 @@ impl Engine {
         username: &str,
         server_name: &str,
         advance_counters: bool,
+        nonce: &str,
     ) -> Result<SendOutcome, String> {
         if self.emergency_stop.load(Ordering::SeqCst) {
             return Err("dừng khẩn cấp đang bật".into());
@@ -1068,6 +1109,7 @@ impl Engine {
                     username,
                     server_name,
                     &antiban,
+                    nonce,
                 )
                 .await;
         }
@@ -1266,6 +1308,7 @@ impl Engine {
                         &embeds,
                         &antiban,
                         &mut rng,
+                        nonce,
                     )
                     .await
                     .map(|(id, entry)| (id, entry.into_iter().collect()))
@@ -1281,6 +1324,7 @@ impl Engine {
                 &embeds,
                 &antiban,
                 &mut rng,
+                nonce,
             )
             .await
             .map(|(id, entry)| (id, entry.into_iter().collect()))
@@ -1332,9 +1376,10 @@ impl Engine {
     /// the send-log row the send produced (if any) — the caller
     /// persists the row: immediately for manual/test sends, inside
     /// the `record_send_with_logs` transaction for scheduled runs (T-PR1-08).
-    // The retry path genuinely needs all seven inputs (scenario,
-    // sender, destination, content, embeds, anti-ban, rng); grouping
-    // them into a struct would churn every call site for no gain.
+    // The retry path genuinely needs all eight inputs (scenario,
+    // sender, destination, content, embeds, anti-ban, rng, nonce);
+    // grouping them into a struct would churn every call site for
+    // no gain.
     #[allow(clippy::too_many_arguments)]
     async fn send_message_with_retry(
         &self,
@@ -1345,6 +1390,7 @@ impl Engine {
         embeds: &[crate::embed::Embed],
         antiban: &AntiBanConfig,
         rng: &mut StdRng,
+        nonce: &str,
     ) -> Result<(String, Option<SendLogEntry>), String> {
         // Log channel: the destination's channel in webhook mode (so
         // per-destination stats and filters work), the scenario's
@@ -1368,11 +1414,13 @@ impl Engine {
         for s in &skipped {
             tracing::warn!("scenario '{}': attachment skipped: {s}", scenario.name);
         }
-        // PR-02 (B1-D03): one nonce per logical send, generated
-        // BEFORE the retry loop and kept identical across every
-        // attempt, so Discord can dedupe a retry whose first
-        // attempt was already accepted but whose response was lost.
-        let nonce = make_nonce();
+        // Follow-up/pr02-review, T-PR2-01: one nonce per logical
+        // send — the caller passes the intent nonce for scheduled
+        // runs (read back from the store, so every retry of the
+        // same due run reuses it) or a fresh nonce for manual /
+        // test sends. Kept identical across every attempt, so
+        // Discord can dedupe a retry whose first attempt was
+        // already accepted but whose response was lost.
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1384,7 +1432,7 @@ impl Engine {
                         embeds,
                         &opts,
                         scenario.poll.as_ref(),
-                        &nonce,
+                        nonce,
                     )
                     .await
             } else {
@@ -1396,7 +1444,7 @@ impl Engine {
                         &opts,
                         scenario.poll.as_ref(),
                         &files,
-                        &nonce,
+                        nonce,
                     )
                     .await
             };
@@ -1524,6 +1572,19 @@ impl Engine {
                     return Err(format!("dừng ngay: {m}"));
                 }
                 Err(DiscordError::Other(m)) => {
+                    // Follow-up/pr02-review, T-PR2-03: webhook
+                    // execute has no nonce field, so an ambiguous
+                    // webhook failure can never be deduped — a
+                    // single attempt only. The `uncertain:` error
+                    // is consumed by the run loop (intent marked
+                    // uncertain, never re-sent) instead of
+                    // releasing the intent for a retry that could
+                    // duplicate the message.
+                    if sender.is_webhook() {
+                        return Err(format!(
+                            "uncertain: webhook thất bại, không rõ tin đã nhận hay chưa nên không thử lại: {m}"
+                        ));
+                    }
                     if attempt >= 3 {
                         // Follow-up/pr01-review, T-PR1-02: after 3
                         // attempts the request may already have been
@@ -1787,11 +1848,21 @@ impl Engine {
     /// prefix commands, a summary for slash). Retry safety: a
     /// "defer:" error (rate limit / cooldown) means the run is
     /// retried later — safe only while nothing has run yet. Once a
-    /// command already succeeded in this firing, a later command's
-    /// "defer:" is demoted to a hard error (run consumed, failure
-    /// row, no retry) so the earlier command is never sent twice.
-    /// "skip:" / hard errors already consume the run, so they pass
-    /// through unchanged.
+    /// command already succeeded in this firing, ANY error from a
+    /// later command (a "defer:", an Emergency Stop, a hard
+    /// failure) becomes `uncertain:` (see
+    /// `demote_defer_after_partial`), so the run is consumed and
+    /// never re-fired — the earlier command is never sent twice. A
+    /// bare hard error would NOT do: the `Failed` branch releases
+    /// the intent and the next tick re-fires the same due run.
+    /// Errors that already consume the run (`uncertain:`, `skip:`,
+    /// `invalid scenario:`) pass through unchanged.
+    /// `nonce` is the Discord-format nonce for this firing: the
+    /// stored intent nonce (T-PR2-01). Each command node derives its
+    /// own nonce from it (see `command_node_nonce`), so a retried
+    /// node cannot duplicate an accepted send, while two distinct
+    /// commands never share a nonce in the same channel.
+    #[allow(clippy::too_many_arguments)]
     async fn send_commands(
         &self,
         scenario: &Scenario,
@@ -1800,14 +1871,27 @@ impl Engine {
         username: &str,
         server_name: &str,
         antiban: &AntiBanConfig,
+        nonce: &str,
     ) -> Result<SendOutcome, String> {
         let mut last_ok = String::new();
         let mut log_entries: Vec<SendLogEntry> = Vec::new();
         let mut ran = 0usize;
-        for node in cmd_nodes {
+        for (node_idx, node) in cmd_nodes.iter().enumerate() {
             let cfg = CommandConfig::from_node(node);
+            // One nonce per logical send: the node index makes each
+            // command's nonce distinct within this firing, while the
+            // intent nonce keeps it stable across a re-fire.
+            let node_nonce = command_node_nonce(nonce, node_idx);
             match self
-                .send_command(scenario, &cfg, sender, username, server_name, antiban)
+                .send_command(
+                    scenario,
+                    &cfg,
+                    sender,
+                    username,
+                    server_name,
+                    antiban,
+                    &node_nonce,
+                )
                 .await
             {
                 Ok(outcome) => {
@@ -1836,6 +1920,7 @@ impl Engine {
     /// auto-break) — but NOT Smart Templates variation, which would
     /// corrupt a command (random emoji / case flips). Slash commands
     /// use the interaction endpoint instead (see `send_slash`).
+    #[allow(clippy::too_many_arguments)]
     async fn send_command(
         &self,
         scenario: &Scenario,
@@ -1844,6 +1929,7 @@ impl Engine {
         username: &str,
         server_name: &str,
         antiban: &AntiBanConfig,
+        nonce: &str,
     ) -> Result<SendOutcome, String> {
         // Defensive: send_once already rejects commands in webhook mode.
         let MessageSender::User(client) = sender else {
@@ -1910,7 +1996,16 @@ impl Engine {
         }
         // Prefix commands are user-mode only: no destination, no embed.
         let (message_id, entry) = self
-            .send_message_with_retry(scenario, sender, None, &clean, &[], antiban, &mut rng)
+            .send_message_with_retry(
+                scenario,
+                sender,
+                None,
+                &clean,
+                &[],
+                antiban,
+                &mut rng,
+                nonce,
+            )
             .await?;
         Ok(SendOutcome {
             message_id,
@@ -2249,7 +2344,13 @@ impl Engine {
                 // due and hits the same intent.
                 let due_utc = due.with_timezone(&Utc);
                 let intent_id = format!("{}@{}", scenario.id, due_utc.to_rfc3339());
-                let intent_nonce = uuid::Uuid::new_v4().to_string();
+                // Follow-up/pr02-review, T-PR2-01: the intent nonce
+                // is a Discord-format nonce (`make_nonce()`, decimal
+                // snowflake), NOT a UUID — a UUID is not a snowflake
+                // and Discord cannot dedupe on it. It is generated
+                // here, at claim time, and read back below so every
+                // retry of this due run reuses the same nonce.
+                let intent_nonce = make_nonce();
                 match self.store.claim_send_intent(
                     &intent_id,
                     &scenario.id,
@@ -2342,6 +2443,20 @@ impl Engine {
                         continue;
                     }
                 }
+                // Follow-up/pr02-review, T-PR2-01: use the nonce
+                // STORED with the intent, not the fresh candidate
+                // above — `claim_send_intent` uses INSERT OR IGNORE,
+                // so when the row already existed the stored nonce
+                // is the first one, and a retry must carry it for
+                // Discord to dedupe against the first attempt. On a
+                // fresh claim this is the nonce just generated.
+                // (The read-back falls back to it if the row is
+                // somehow gone — it cannot happen mid-tick, the
+                // claim just succeeded.)
+                let intent_nonce = self
+                    .store
+                    .send_intent_nonce(&intent_id)
+                    .unwrap_or(intent_nonce);
                 let mut results: Vec<TargetResult> = Vec::new();
                 for (ti, (sender, destination)) in targets.iter().enumerate() {
                     // Only the first distinct channel may send (user mode).
@@ -2400,6 +2515,7 @@ impl Engine {
                             // `record_send_with_logs` transaction (finish_run),
                             // not per-target inside send_once.
                             false,
+                            &intent_nonce,
                         )
                         .await;
                     results.push(TargetResult {
@@ -2762,25 +2878,69 @@ mod tests {
             demote_defer_after_partial(0, "defer: cooling down".to_string()),
             "defer: cooling down"
         );
-        // One command already ran: the "defer:" loses its prefix, so
-        // the run is consumed as a hard failure instead of retrying
-        // (which would send the first command twice).
+        // Nothing ran yet: an Emergency Stop also passes through —
+        // no command went out, so the run may retry.
+        assert_eq!(
+            demote_defer_after_partial(0, "đã bấm dừng khẩn cấp trong lúc chờ".to_string()),
+            "đã bấm dừng khẩn cấp trong lúc chờ"
+        );
+        // One command already ran: the "defer:" becomes
+        // `uncertain:`, so the run loop consumes the run instead of
+        // releasing the intent for a retry that would send the
+        // first command twice.
         let demoted = demote_defer_after_partial(1, "defer: Discord giới hạn".to_string());
         assert!(
-            !demoted.starts_with("defer:"),
-            "demoted error must not retry: {demoted}"
+            demoted.starts_with("uncertain:"),
+            "demoted error must be consumed, not retried: {demoted}"
         );
         assert!(demoted.contains("1 lệnh"), "detail: {demoted}");
         assert!(demoted.contains("Discord giới hạn"), "detail: {demoted}");
-        // Hard errors and skips pass through unchanged either way.
-        assert_eq!(
-            demote_defer_after_partial(2, "network error".to_string()),
-            "network error"
+        // Follow-up/pr02-review, T-PR2-05: an Emergency Stop on
+        // the next command after earlier commands ran is
+        // non-retryable too — same `uncertain:` consumption.
+        let stopped =
+            demote_defer_after_partial(1, "đã bấm dừng khẩn cấp trong lúc chờ".to_string());
+        assert!(
+            stopped.starts_with("uncertain:"),
+            "emergency stop after a partial run must not retry: {stopped}"
         );
+        assert!(stopped.contains("1 lệnh"), "detail: {stopped}");
+        // A hard error after a partial run is consumed the same way.
+        let failed = demote_defer_after_partial(2, "network error".to_string());
+        assert!(
+            failed.starts_with("uncertain:"),
+            "hard error after a partial run must not retry: {failed}"
+        );
+        assert!(failed.contains("2 lệnh"), "detail: {failed}");
+        assert!(failed.contains("network error"), "detail: {failed}");
+        // Errors that already consume the run pass through unchanged.
         assert_eq!(
             demote_defer_after_partial(1, "skip: cap reached".to_string()),
             "skip: cap reached"
         );
+        assert_eq!(
+            demote_defer_after_partial(1, "uncertain: thất bại sau 3 lần thử: timeout".to_string()),
+            "uncertain: thất bại sau 3 lần thử: timeout"
+        );
+    }
+
+    #[test]
+    fn command_node_nonce_is_distinct_per_node_and_stable_across_refires() {
+        // Follow-up/pr02-review, T-PR2-01: two distinct commands in
+        // one firing share a channel, so they must never share a
+        // nonce (Discord dedup would collapse the second into the
+        // first); a re-fire of the same run must reuse the same
+        // per-node nonce for the same node.
+        let base = "123456789012345678";
+        let n0 = command_node_nonce(base, 0);
+        let n1 = command_node_nonce(base, 1);
+        let n2 = command_node_nonce(base, 2);
+        assert_eq!(n0, base);
+        assert_ne!(n0, n1);
+        assert_ne!(n1, n2);
+        assert_ne!(n0, n2);
+        assert!(n1.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(command_node_nonce(base, 1), n1);
     }
 
     #[test]
