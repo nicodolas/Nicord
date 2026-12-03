@@ -383,11 +383,10 @@ fn blob_key_for_decrypt_with(kr: &dyn Keyring) -> Zeroizing<[u8; 32]> {
 /// (KEK when the keyring is reachable, derived key otherwise).
 /// This is the only way new blobs should be written; `crypto`
 /// functions encrypt with the derived key directly and are kept
-/// for decrypting blobs from older versions.
-pub fn encrypt_machine_blob(plaintext: &str) -> Result<String, String> {
-    encrypt_machine_blob_with(plaintext, &OsKeyring)
-}
-
+/// for decrypting blobs from older versions. The keyring is always
+/// injected (T2-PR9-09): there is no `OsKeyring` convenience
+/// wrapper, so no caller can accidentally touch the real keyring
+/// when a mock was meant.
 pub fn encrypt_machine_blob_with(plaintext: &str, kr: &dyn Keyring) -> Result<String, String> {
     encrypt_with_key(&blob_key_with(kr), plaintext)
 }

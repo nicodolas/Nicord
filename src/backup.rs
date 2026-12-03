@@ -41,7 +41,7 @@ use crate::{
     destination::Destination,
     scenario::Scenario,
     secret_store::{
-        destination_entry, encrypt_machine_blob, load_secret, store_secret_with, Keyring,
+        destination_entry, encrypt_machine_blob_with, load_secret, store_secret_with, Keyring,
         OsKeyring, ENTRY_ACCOUNT_TOKEN, ENTRY_LEGACY_WEBHOOK,
     },
     store::{AppConfig, Store, WebhookHealth},
@@ -425,8 +425,10 @@ enum SecretSlot {
 ///    (KDF, passphrase, destination/scenario/template validation,
 ///    the destination ceiling) runs BEFORE any write, and portable
 ///    secrets are decrypted to plaintext in memory only, then held
-///    as machine blobs. Nothing in this phase touches the keyring
-///    or the database, so a failure here provably changes nothing.
+///    as machine blobs. Blob forms go through the injected keyring
+///    only (T2-PR9-09): forming a blob may create the machine-KEK
+///    entry there, but no secret entry is written and the database
+///    is untouched, so a failure here leaves no user secret behind.
 /// 2. Atomic database replacement: one transaction replaces all
 ///    three tables (see `Store::replace_all`).
 /// 3. Best-effort keyring upgrade (portable mode only): each secret
@@ -514,7 +516,7 @@ fn apply_import_with(
                     SecretSlot::ConfigToken,
                 ));
             }
-            config.encrypted_token = blob_form(&token_plain)?;
+            config.encrypted_token = blob_form(&token_plain, kr)?;
             let url_plain = portable_decrypt(&secrets.webhook_url, key, "webhook URL")?;
             if !url_plain.is_empty() {
                 pending_secrets.push((
@@ -523,7 +525,7 @@ fn apply_import_with(
                     SecretSlot::ConfigWebhook,
                 ));
             }
-            config.encrypted_webhook_url = blob_form(&url_plain)?;
+            config.encrypted_webhook_url = blob_form(&url_plain, kr)?;
         }
     }
 
@@ -557,7 +559,7 @@ fn apply_import_with(
                             SecretSlot::Destination(d.id.clone()),
                         ));
                     }
-                    d.encrypted_url = blob_form(&plain)?;
+                    d.encrypted_url = blob_form(&plain, kr)?;
                 }
                 Err(e) => {
                     report.destinations_skipped += 1;
@@ -768,12 +770,14 @@ fn portable_decrypt(blob: &str, key: &[u8; 32], what: &str) -> Result<Zeroizing<
 /// Blob form of a plaintext secret: empty stays empty, else a
 /// machine-encrypted blob (always a valid stored form; the phase-3
 /// upgrade replaces it with a keyring reference when available).
-/// Blobs use the KEK-backed machine encryption (B2-D01).
-fn blob_form(plain: &str) -> Result<String, String> {
+/// Blobs use the KEK-backed machine encryption (B2-D01) through the
+/// injected keyring (T2-PR9-09): phase 1 must not reach the real OS
+/// keyring, so a rejected import can never create a KEK entry there.
+fn blob_form(plain: &str, kr: &dyn Keyring) -> Result<String, String> {
     if plain.is_empty() {
         Ok(String::new())
     } else {
-        encrypt_machine_blob(plain)
+        encrypt_machine_blob_with(plain, kr)
     }
 }
 
@@ -1018,6 +1022,43 @@ mod tests {
         assert_eq!(
             load_secret_with(&imported.encrypted_token, &kr).unwrap(),
             "tok-abc"
+        );
+    }
+
+    #[test]
+    fn phase1_blob_form_uses_the_injected_keyring() {
+        use crate::secret_store::{load_secret_with, MockKeyring, ENTRY_MACHINE_KEK};
+        let store = test_store();
+        let cfg = AppConfig {
+            encrypted_token: encrypt_token("tok-abc").unwrap(),
+            ..AppConfig::default()
+        };
+        let mut d = Destination::new("D1");
+        d.encrypted_url = encrypt_token("https://discord.com/api/webhooks/9/xyz").unwrap();
+        store.save_destination(&d).unwrap();
+        let (file, _) =
+            build_export_with_iterations(&store, &cfg, ExportMode::Portable, "correct horse", 1000)
+                .unwrap();
+        let kr = MockKeyring::new(true);
+        let (imported, _) = apply_import_with(&store, &file, "correct horse", &kr).unwrap();
+        // Phase 1 forms the machine blobs, so the machine KEK must
+        // have been created in the INJECTED keyring (T2-PR9-09).
+        // Before the fix `blob_form` used the real `OsKeyring`, so
+        // phase 1 could create a KEK entry in the real OS keyring
+        // even when a later validation step rejected the import.
+        // Phase 3 never creates a KEK here — every secret is stored
+        // as a `kr:` reference — so this entry can only come from
+        // phase 1.
+        assert!(kr.contains(ENTRY_MACHINE_KEK));
+        // And the import itself still restores the secrets.
+        assert_eq!(
+            load_secret_with(&imported.encrypted_token, &kr).unwrap(),
+            "tok-abc"
+        );
+        let dests = store.load_destinations().unwrap();
+        assert_eq!(
+            load_secret_with(&dests[0].encrypted_url, &kr).unwrap(),
+            "https://discord.com/api/webhooks/9/xyz"
         );
     }
 
