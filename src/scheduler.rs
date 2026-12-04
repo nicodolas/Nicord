@@ -465,7 +465,8 @@ impl Engine {
 
     /// The last recorded persistence failure, if any (M2). Read
     /// by the Dashboard health card. Cleared by the next
-    /// successful run-state save.
+    /// successful persist (run-state save or destination-pause
+    /// save).
     pub fn last_persist_error(&self) -> Option<String> {
         self.last_persist_error.lock().ok().and_then(|s| s.clone())
     }
@@ -484,6 +485,34 @@ impl Engine {
     fn set_error_pause(&self, secs: u64) {
         if let Ok(mut slot) = self.error_pause_until.lock() {
             *slot = Some(Instant::now() + Duration::from_secs(secs.max(1)));
+        }
+    }
+
+    /// True when a persist error string is a SQLite lock failure
+    /// ("database is locked" / "database is busy", including the
+    /// table-locked variant). Only lock errors are transient
+    /// enough to retry (B1-D11).
+    fn is_db_lock_error(err: &str) -> bool {
+        let lower = err.to_lowercase();
+        lower.contains("database is locked")
+            || lower.contains("database is busy")
+            || lower.contains("database table is locked")
+    }
+
+    /// Run `op`, retrying once (25 ms apart) when it fails with a
+    /// SQLite lock error (B1-D11). Other errors return
+    /// immediately: retrying them cannot help.
+    fn retry_once_on_db_lock<T>(mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        match op() {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if Self::is_db_lock_error(&e) {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    op()
+                } else {
+                    Err(e)
+                }
+            }
         }
     }
 
@@ -509,6 +538,36 @@ impl Engine {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 }
+            }
+        }
+    }
+
+    /// Persist a destination failure-state change (pause or
+    /// resume), retrying once on a DB lock (B1-D11) and recording
+    /// the failure like `save_run_state` when it still fails: a
+    /// swallowed failure leaves the destination unpaused, so the
+    /// next run 404/401s again and the pause is lost on restart
+    /// (and a swallowed resume leaves the UI showing "resumed"
+    /// while the DB still has it paused). The pause is visible in
+    /// the Dashboard health card via `last_persist_error`.
+    /// Returns true when the new state reached the disk; callers
+    /// must only update in-memory state on true.
+    pub(crate) fn persist_destination_failure(
+        &self,
+        dest_id: &str,
+        state: FailureState,
+        detail: &str,
+    ) -> bool {
+        match Self::retry_once_on_db_lock(|| {
+            self.store.set_destination_failure(dest_id, state, detail)
+        }) {
+            Ok(()) => {
+                self.clear_persist_error();
+                true
+            }
+            Err(e) => {
+                self.record_persist_error("destination pause", &e);
+                false
             }
         }
     }
@@ -735,11 +794,7 @@ impl Engine {
         if self.record_dest_error(dest_id) {
             if let Ok(Some(current)) = self.store.load_destination(dest_id) {
                 if current.failure_state == FailureState::Ok {
-                    let _ = self.store.set_destination_failure(
-                        dest_id,
-                        FailureState::PausedErrors,
-                        safe_err,
-                    );
+                    self.persist_destination_failure(dest_id, FailureState::PausedErrors, safe_err);
                     crate::notify::play(crate::notify::SoundEvent::DestinationPaused);
                 }
             }
@@ -1331,7 +1386,7 @@ impl Engine {
         };
         // Counters increment ONLY on a successful send: a failed
         // or deferred run must not advance the series. A failed
-        // increment is logged, never fatal — the message went out.
+        // persist is logged, never fatal — the message went out.
         // PR-01: the scheduled run loop passes `advance_counters =
         // false` and advances counters inside the `record_send_with_logs`
         // transaction instead, so a crash cannot increment without
@@ -1345,7 +1400,9 @@ impl Engine {
         // the scenario) and the send-log rows, so the run loop can
         // persist both atomically with the run consumption.
         // Manual/test sends have no run-loop transaction: their
-        // log rows are written here, immediately, as before.
+        // log rows and counters are written here, immediately, as
+        // before — but in ONE transaction (PR-07, B2-D07), so a
+        // crash cannot advance a counter without its log row.
         if let Ok((_, log_entries)) = &result {
             if let Some(idx) = picked_idx {
                 self.last_msg_index
@@ -1354,13 +1411,11 @@ impl Engine {
                     .insert(scenario.id.clone(), idx);
             }
             if advance_counters {
-                for name in &counter_list {
-                    if let Err(e) = self.store.increment_counter(name) {
-                        tracing::warn!("could not increment counter '{name}': {e}");
-                    }
-                }
-                for entry in log_entries {
-                    self.write_log(entry);
+                if let Err(e) = self
+                    .store
+                    .record_manual_send(&counter_list, log_entries.as_slice())
+                {
+                    tracing::warn!("could not persist manual send (counters + logs): {e}");
                 }
             }
         }
@@ -1548,7 +1603,7 @@ impl Engine {
                 }
                 Err(DiscordError::Unauthorized(m)) | Err(DiscordError::Forbidden(m)) => {
                     if let Some(dest) = destination {
-                        let _ = self.store.set_destination_failure(
+                        self.persist_destination_failure(
                             &dest.id,
                             FailureState::Paused401,
                             &format!("dừng ngay: {m}"),
@@ -1562,7 +1617,7 @@ impl Engine {
                     // further sends would only 404 again. The user
                     // resumes it from Destinations after fixing it.
                     if let Some(dest) = destination {
-                        let _ = self.store.set_destination_failure(
+                        self.persist_destination_failure(
                             &dest.id,
                             FailureState::Paused404,
                             &format!("dừng ngay: {m}"),
@@ -1710,7 +1765,7 @@ impl Engine {
                 }
                 Err(DiscordError::Unauthorized(m)) | Err(DiscordError::Forbidden(m)) => {
                     if let Some(dest) = destination {
-                        let _ = self.store.set_destination_failure(
+                        self.persist_destination_failure(
                             &dest.id,
                             FailureState::Paused401,
                             &format!("dừng ngay: {m}"),
@@ -3072,6 +3127,94 @@ mod tests {
         // A successful run-state save clears it.
         let scenario = Scenario::new("t");
         engine.save_run_state(&scenario, "test save");
+        assert!(engine.last_persist_error().is_none());
+    }
+
+    #[test]
+    fn db_lock_error_detection_matches_sqlite_lock_messages() {
+        assert!(Engine::is_db_lock_error("database is locked"));
+        assert!(Engine::is_db_lock_error("database is busy"));
+        assert!(Engine::is_db_lock_error("database table is locked"));
+        assert!(Engine::is_db_lock_error("Error code 5: database is locked"));
+        assert!(!Engine::is_db_lock_error("disk I/O error"));
+        assert!(!Engine::is_db_lock_error("no such table: meta"));
+        assert!(!Engine::is_db_lock_error(""));
+    }
+
+    #[test]
+    fn db_lock_retry_retries_once_then_succeeds() {
+        // B1-D11: a transient lock must not lose the write — the
+        // second attempt succeeds.
+        let mut calls = 0;
+        let r = Engine::retry_once_on_db_lock(|| {
+            calls += 1;
+            if calls == 1 {
+                Err::<(), String>("database is locked".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn db_lock_retry_gives_up_after_the_second_lock_failure() {
+        let mut calls = 0;
+        let r = Engine::retry_once_on_db_lock(|| {
+            calls += 1;
+            Err::<(), String>("database is locked".to_string())
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 2, "exactly one retry, then give up");
+    }
+
+    #[test]
+    fn db_lock_retry_does_not_retry_other_errors() {
+        let mut calls = 0;
+        let r = Engine::retry_once_on_db_lock(|| {
+            calls += 1;
+            Err::<(), String>("disk I/O error".to_string())
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1, "a non-lock error is not retried");
+    }
+
+    #[test]
+    fn persist_destination_failure_persists_the_pause() {
+        // B1-D11: the happy path — the pause lands in the DB so a
+        // restart keeps the destination paused.
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store.clone(), AntiBanConfig::default(), 300, 5);
+        let mut dest = crate::destination::Destination::new("D1");
+        store.save_destination(&dest).unwrap();
+        assert!(engine.persist_destination_failure(&dest.id, FailureState::Paused404, "gone",));
+        dest = store.load_destination(&dest.id).unwrap().unwrap();
+        assert_eq!(dest.failure_state, FailureState::Paused404);
+        assert_eq!(dest.last_error, "gone");
+        assert!(dest.paused_at.is_some());
+        assert!(engine.last_persist_error().is_none());
+    }
+
+    #[test]
+    fn persist_destination_failure_success_clears_old_persist_error() {
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store.clone(), AntiBanConfig::default(), 300, 5);
+        let dest = crate::destination::Destination::new("D1");
+        store.save_destination(&dest).unwrap();
+        engine.record_persist_error("test save", "disk full (simulated)");
+        assert!(engine.last_persist_error().is_some());
+        assert!(engine.persist_destination_failure(&dest.id, FailureState::Paused404, "gone",));
+        assert!(engine.last_persist_error().is_none());
+    }
+
+    #[test]
+    fn persist_destination_failure_missing_destination_is_a_noop() {
+        // set_destination_failure is a no-op for an unknown id, so
+        // no persist error is recorded for it.
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, AntiBanConfig::default(), 300, 5);
+        assert!(engine.persist_destination_failure("no-such-id", FailureState::Paused401, "x",));
         assert!(engine.last_persist_error().is_none());
     }
 
