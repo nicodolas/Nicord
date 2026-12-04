@@ -8930,8 +8930,12 @@ mod tests {
     /// Tests that build a full `NicordApp` must never touch the
     /// user's real config: `NicordApp::new` may save the migrated
     /// config, and `save_config` writes to `config_dir()`. Point
-    /// XDG at a throwaway dir first (process-global — serialized
-    /// by `CONFIG_TEST_LOCK` with the other config tests).
+    /// the test-only `NICORD_TEST_CONFIG_DIR` override (see
+    /// `store::config_dir`) at a throwaway dir first — `dirs`
+    /// only honours `XDG_CONFIG_HOME` on Linux, so XDG alone
+    /// would write to the real OS config dir on macOS/Windows.
+    /// Process-global — serialized by `CONFIG_TEST_LOCK` with
+    /// the other config tests.
     static CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Take the config-test lock, recovering from a poisoned lock:
@@ -8942,6 +8946,11 @@ mod tests {
 
     fn test_config_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("nicord-test-config-{}", std::process::id()));
+        // Create it up front: the blocker test writes a file into
+        // it, and on macOS/Windows nothing else creates it first
+        // (on Linux `save_config` used to create it implicitly).
+        std::fs::create_dir_all(&dir).expect("create test config dir");
+        std::env::set_var("NICORD_TEST_CONFIG_DIR", &dir);
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         dir
     }
@@ -9035,11 +9044,12 @@ mod tests {
         // config — or the writable test dir.
         let blocker = dir.join("not-a-dir");
         std::fs::write(&blocker, b"x").unwrap();
+        std::env::set_var("NICORD_TEST_CONFIG_DIR", &blocker);
         std::env::set_var("XDG_CONFIG_HOME", &blocker);
         let app = NicordApp::new(Arc::new(Store::open_memory().unwrap()));
-        // Assert while XDG still points at the blocker — restoring
-        // it first would make the save succeed against the
-        // writable test dir.
+        // Assert while the override still points at the blocker —
+        // restoring it first would make the save succeed against
+        // the writable test dir.
         assert!(!app.save_config_or_report());
         assert!(
             app.status_text().contains("Không lưu được cấu hình"),
@@ -9047,6 +9057,7 @@ mod tests {
             app.status_text()
         );
         // Restore the writable dir for the rest of the process.
+        std::env::set_var("NICORD_TEST_CONFIG_DIR", &dir);
         std::env::set_var("XDG_CONFIG_HOME", &dir);
     }
 }

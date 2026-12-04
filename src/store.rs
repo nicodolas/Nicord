@@ -290,6 +290,16 @@ fn default_log_retention_days() -> u32 {
 }
 
 pub fn config_dir() -> PathBuf {
+    // Test-only override (compiled out of the shipped binary):
+    // `dirs::config_dir()` only honours `XDG_CONFIG_HOME` on Linux —
+    // on macOS it uses `~/Library/Application Support` and on Windows
+    // `%APPDATA%`, so tests that set XDG wrote to the real OS config
+    // dir on those platforms and read back `NotFound`. Unit tests set
+    // `NICORD_TEST_CONFIG_DIR` to a throwaway dir instead.
+    #[cfg(test)]
+    if let Ok(dir) = std::env::var("NICORD_TEST_CONFIG_DIR") {
+        return PathBuf::from(dir).join("nicord");
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("nicord")
