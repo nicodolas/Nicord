@@ -132,7 +132,7 @@ pub fn run() -> eframe::Result<()> {
         "Nicord",
         options,
         Box::new(|cc| {
-            // Saved theme (dark default) + UI scale + bundled Inter font.
+            // Saved theme (light default) + UI scale + bundled Inter font.
             let saved = store::load_config();
             theme::apply_theme(
                 &cc.egui_ctx,

@@ -103,7 +103,7 @@ pub struct AppConfig {
     /// unknown codes fall back to Vietnamese (see `i18n::Lang`).
     #[serde(default = "default_language")]
     pub language: String,
-    /// UI theme code ("dark" default, "light"). Applied instantly;
+    /// UI theme code ("light" default, "dark"). Applied instantly;
     /// unknown codes fall back to Dark (see `theme::ThemeChoice`).
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -270,7 +270,7 @@ fn default_language() -> String {
 }
 
 fn default_theme() -> String {
-    "dark".to_string()
+    "light".to_string()
 }
 
 fn default_ui_scale() -> String {
@@ -2808,10 +2808,29 @@ mod tests {
         assert_eq!(cfg.max_destinations, 10);
         assert_eq!(cfg.consecutive_error_limit, 5);
         assert_eq!(cfg.language, "vi");
-        assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.theme, "light");
         assert!(cfg.autostart);
         assert!(cfg.auto_check_updates);
         assert!(cfg.sound_enabled);
+    }
+
+    #[test]
+    fn default_config_theme_is_light() {
+        // Quyết định Robinson 2026-12-04: theme mặc định là Sáng.
+        assert_eq!(AppConfig::default().theme, "light");
+        // Config rỗng (thiếu field theme) cũng phải ra "light" qua serde default.
+        let from_empty: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty.theme, "light");
+    }
+
+    #[test]
+    fn saved_dark_theme_is_respected() {
+        // Người dùng đã chọn Tối trước đây: config lưu "dark" vẫn mở Dark,
+        // đổi mặc định không được ghi đè lựa chọn đã lưu.
+        use crate::theme::ThemeChoice;
+        let from_saved: AppConfig = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(from_saved.theme, "dark");
+        assert_eq!(ThemeChoice::from_code(&from_saved.theme), ThemeChoice::Dark);
     }
 
     #[test]

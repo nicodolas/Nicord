@@ -8640,6 +8640,15 @@ impl NicordApp {
                 self.selected = None;
                 self.config = AppConfig::default();
                 let config_saved = self.save_config_or_report();
+                // Apply the reset theme at once (A28-PR13-06): the
+                // default config is Light now, but without this the
+                // palette/style stay Dark until restart, so the
+                // Onboarding screen after reset would still be dark.
+                crate::theme::apply_theme(
+                    ui.ctx(),
+                    crate::theme::ThemeChoice::from_code(&self.config.theme),
+                    crate::theme::UiScale::from_code(&self.config.ui_scale),
+                );
                 self.screen = Screen::Onboarding;
                 if let Some(e) = delete_err {
                     self.set_status(&format!("Không xóa được {e}"));
