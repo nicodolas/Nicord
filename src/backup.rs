@@ -37,17 +37,18 @@
 //! silently dropped.
 
 use crate::{
-    crypto::{decrypt_with_key, encrypt_token, encrypt_with_key, pbkdf2_hmac_sha256, random_salt},
+    crypto::{decrypt_with_key, encrypt_with_key, pbkdf2_hmac_sha256, random_salt},
     destination::Destination,
     scenario::Scenario,
     secret_store::{
-        destination_entry, load_secret, store_secret_with, Keyring, OsKeyring, ENTRY_ACCOUNT_TOKEN,
-        ENTRY_LEGACY_WEBHOOK,
+        destination_entry, encrypt_machine_blob_with, load_secret, store_secret_with, Keyring,
+        OsKeyring, ENTRY_ACCOUNT_TOKEN, ENTRY_LEGACY_WEBHOOK,
     },
     store::{AppConfig, Store, WebhookHealth},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub const EXPORT_FORMAT: &str = "nicord-export";
 pub const EXPORT_VERSION: u32 = 1;
@@ -117,12 +118,20 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
-/// Derive a 32-byte export key from a passphrase + salt.
-fn export_key(passphrase: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
-    let dk = pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, iterations, 32);
-    let mut key = [0u8; 32];
+/// Derive a 32-byte export key from a passphrase + salt. The key
+/// is wiped from RAM when it drops (`Zeroizing`, B2-D13); an
+/// iteration count of 0 is an error, never a panic (B2-D12).
+fn export_key(
+    passphrase: &str,
+    salt: &[u8],
+    iterations: u32,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    // T2-PR9-04: `pbkdf2_hmac_sha256` returns a `Zeroizing` buffer,
+    // so the derived key is wiped when this copy drops, too.
+    let dk = pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, iterations, 32)?;
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&dk);
-    key
+    Ok(key)
 }
 
 /// Build an export file from the current state. `passphrase` is
@@ -187,7 +196,7 @@ fn build_export_with_iterations(
         }
         ExportMode::Portable => {
             let salt = random_salt();
-            let key = export_key(passphrase, &salt, iterations);
+            let key = export_key(passphrase, &salt, iterations)?;
             // Decrypt with the machine key, re-encrypt with the
             // export key. A secret that cannot be decrypted locally
             // (e.g. copied from another machine) is exported empty
@@ -416,8 +425,10 @@ enum SecretSlot {
 ///    (KDF, passphrase, destination/scenario/template validation,
 ///    the destination ceiling) runs BEFORE any write, and portable
 ///    secrets are decrypted to plaintext in memory only, then held
-///    as machine blobs. Nothing in this phase touches the keyring
-///    or the database, so a failure here provably changes nothing.
+///    as machine blobs. Blob forms go through the injected keyring
+///    only (T2-PR9-09): forming a blob may create the machine-KEK
+///    entry there, but no secret entry is written and the database
+///    is untouched, so a failure here leaves no user secret behind.
 /// 2. Atomic database replacement: one transaction replaces all
 ///    three tables (see `Store::replace_all`).
 /// 3. Best-effort keyring upgrade (portable mode only): each secret
@@ -444,7 +455,7 @@ fn apply_import_with(
     // comes from the file, bounded to reject denial-of-service
     // values (a hostile file asking for billions of iterations must
     // not hang the app).
-    let portable_key: Option<[u8; 32]> = if file.mode == ExportMode::Portable {
+    let portable_key: Option<Zeroizing<[u8; 32]>> = if file.mode == ExportMode::Portable {
         let secrets = file
             .secrets
             .as_ref()
@@ -464,14 +475,17 @@ fn apply_import_with(
         let salt = B64
             .decode(&secrets.salt_b64)
             .map_err(|_| "file xuất portable có salt không hợp lệ".to_string())?;
-        Some(export_key(passphrase, &salt, secrets.iterations))
+        Some(export_key(passphrase, &salt, secrets.iterations)?)
     } else {
         None
     };
 
     // Secrets decrypted in phase 1, awaiting the phase-3 upgrade:
-    // (keyring entry, plaintext, slot).
-    let mut pending_secrets: Vec<(String, String, SecretSlot)> = Vec::new();
+    // (keyring entry, plaintext, slot). Plaintexts are `Zeroizing`
+    // (B2-D13): phase 3 drains this list, so every plaintext is
+    // wiped from RAM as soon as it has been stored — and on any
+    // early return the drop of the list wipes what is left.
+    let mut pending_secrets: Vec<(String, Zeroizing<String>, SecretSlot)> = Vec::new();
 
     // Phase 1a: config secrets -> plaintext in memory (+ blob forms).
     match file.mode {
@@ -502,7 +516,7 @@ fn apply_import_with(
                     SecretSlot::ConfigToken,
                 ));
             }
-            config.encrypted_token = blob_form(&token_plain)?;
+            config.encrypted_token = blob_form(&token_plain, kr)?;
             let url_plain = portable_decrypt(&secrets.webhook_url, key, "webhook URL")?;
             if !url_plain.is_empty() {
                 pending_secrets.push((
@@ -511,7 +525,7 @@ fn apply_import_with(
                     SecretSlot::ConfigWebhook,
                 ));
             }
-            config.encrypted_webhook_url = blob_form(&url_plain)?;
+            config.encrypted_webhook_url = blob_form(&url_plain, kr)?;
         }
     }
 
@@ -545,7 +559,7 @@ fn apply_import_with(
                             SecretSlot::Destination(d.id.clone()),
                         ));
                     }
-                    d.encrypted_url = blob_form(&plain)?;
+                    d.encrypted_url = blob_form(&plain, kr)?;
                 }
                 Err(e) => {
                     report.destinations_skipped += 1;
@@ -693,9 +707,22 @@ fn apply_import_with(
     // Phase 3: keyring upgrade (portable only; the pending list is
     // empty for other modes). Best-effort: a failure keeps the blob
     // form with a warning — the database already holds valid stored
-    // forms, so this can never fail the import.
-    for (entry, plain, slot) in &pending_secrets {
-        let stored = match store_secret_with(entry, plain, kr) {
+    // forms, so this can never fail the import. The list is
+    // drained, not borrowed: each plaintext is wiped from RAM
+    // (`Zeroizing` drop) as soon as it has been stored, and the
+    // list is empty when the loop ends (B2-D13).
+    for (entry, plain, slot) in pending_secrets.drain(..) {
+        // A destination dropped by validation must not leave an
+        // orphaned keyring entry: its secret was queued in phase 1b
+        // before `validate()` ran, so skip it here, before any
+        // keyring write. The dropped plaintext is wiped by the
+        // `Zeroizing` drop on `continue` (T2-PR9-08).
+        if let SecretSlot::Destination(id) = &slot {
+            if !imported_dests.iter().any(|d| d.id == *id) {
+                continue;
+            }
+        }
+        let stored = match store_secret_with(&entry, &plain, kr) {
             Ok(stored) => stored,
             Err(e) => {
                 report.warnings.push(format!(
@@ -708,7 +735,7 @@ fn apply_import_with(
             SecretSlot::ConfigToken => config.encrypted_token = stored,
             SecretSlot::ConfigWebhook => config.encrypted_webhook_url = stored,
             SecretSlot::Destination(id) => {
-                if let Some(d) = imported_dests.iter_mut().find(|d| &d.id == id) {
+                if let Some(d) = imported_dests.iter_mut().find(|d| d.id == id) {
                     d.encrypted_url = stored;
                     if let Err(e) = store.save_destination(d) {
                         report.warnings.push(format!(
@@ -729,23 +756,28 @@ fn apply_import_with(
 
 /// Decrypt a portable-encrypted value to plaintext. Empty input
 /// stays empty. A wrong passphrase fails here with a clear,
-/// secret-free error. Pure: no keyring, no database.
-fn portable_decrypt(blob: &str, key: &[u8; 32], what: &str) -> Result<String, String> {
+/// secret-free error. Pure: no keyring, no database. The plaintext
+/// is `Zeroizing` (B2-D13): it is wiped when the caller drops it.
+fn portable_decrypt(blob: &str, key: &[u8; 32], what: &str) -> Result<Zeroizing<String>, String> {
     if blob.trim().is_empty() {
-        return Ok(String::new());
+        return Ok(Zeroizing::new(String::new()));
     }
     decrypt_with_key(key, blob)
+        .map(Zeroizing::new)
         .map_err(|_| format!("không giải mã được {what} — sai mật khẩu hoặc file xuất bị hỏng"))
 }
 
 /// Blob form of a plaintext secret: empty stays empty, else a
 /// machine-encrypted blob (always a valid stored form; the phase-3
 /// upgrade replaces it with a keyring reference when available).
-fn blob_form(plain: &str) -> Result<String, String> {
+/// Blobs use the KEK-backed machine encryption (B2-D01) through the
+/// injected keyring (T2-PR9-09): phase 1 must not reach the real OS
+/// keyring, so a rejected import can never create a KEK entry there.
+fn blob_form(plain: &str, kr: &dyn Keyring) -> Result<String, String> {
     if plain.is_empty() {
         Ok(String::new())
     } else {
-        encrypt_token(plain)
+        encrypt_machine_blob_with(plain, kr)
     }
 }
 
@@ -944,6 +976,36 @@ mod tests {
     }
 
     #[test]
+    fn skipped_destination_leaves_no_orphan_keyring_entry() {
+        use crate::secret_store::{Keyring, MockKeyring};
+        let store = test_store();
+        let cfg = AppConfig {
+            encrypted_token: encrypt_token("tok-abc").unwrap(),
+            ..AppConfig::default()
+        };
+        let mut d = Destination::new("D1");
+        d.encrypted_url = encrypt_token("https://discord.com/api/webhooks/9/xyz").unwrap();
+        store.save_destination(&d).unwrap();
+        let (mut file, _) =
+            build_export_with_iterations(&store, &cfg, ExportMode::Portable, "correct horse", 1000)
+                .unwrap();
+        // Break validation after the URL decrypts: an empty name
+        // fails `validate()`, but the portable URL itself decrypts
+        // fine, so phase 1b queues the secret before the
+        // destination is dropped (T2-PR9-08).
+        file.destinations[0].name = String::new();
+        let dest_id = file.destinations[0].id.clone();
+        let kr = MockKeyring::new(true);
+        let (_, report) = apply_import_with(&store, &file, "correct horse", &kr).unwrap();
+        assert_eq!(report.destinations_skipped, 1);
+        assert_eq!(report.destinations_imported, 0);
+        assert!(store.load_destinations().unwrap().is_empty());
+        // No orphan: phase 3 must not have written the skipped
+        // destination's URL into the keyring.
+        assert!(kr.get(&destination_entry(&dest_id)).is_err());
+    }
+
+    #[test]
     fn portable_import_without_keyring_keeps_blobs() {
         use crate::secret_store::{load_secret_with, MockKeyring};
         let store = test_store();
@@ -960,6 +1022,43 @@ mod tests {
         assert_eq!(
             load_secret_with(&imported.encrypted_token, &kr).unwrap(),
             "tok-abc"
+        );
+    }
+
+    #[test]
+    fn phase1_blob_form_uses_the_injected_keyring() {
+        use crate::secret_store::{load_secret_with, MockKeyring, ENTRY_MACHINE_KEK};
+        let store = test_store();
+        let cfg = AppConfig {
+            encrypted_token: encrypt_token("tok-abc").unwrap(),
+            ..AppConfig::default()
+        };
+        let mut d = Destination::new("D1");
+        d.encrypted_url = encrypt_token("https://discord.com/api/webhooks/9/xyz").unwrap();
+        store.save_destination(&d).unwrap();
+        let (file, _) =
+            build_export_with_iterations(&store, &cfg, ExportMode::Portable, "correct horse", 1000)
+                .unwrap();
+        let kr = MockKeyring::new(true);
+        let (imported, _) = apply_import_with(&store, &file, "correct horse", &kr).unwrap();
+        // Phase 1 forms the machine blobs, so the machine KEK must
+        // have been created in the INJECTED keyring (T2-PR9-09).
+        // Before the fix `blob_form` used the real `OsKeyring`, so
+        // phase 1 could create a KEK entry in the real OS keyring
+        // even when a later validation step rejected the import.
+        // Phase 3 never creates a KEK here — every secret is stored
+        // as a `kr:` reference — so this entry can only come from
+        // phase 1.
+        assert!(kr.contains(ENTRY_MACHINE_KEK));
+        // And the import itself still restores the secrets.
+        assert_eq!(
+            load_secret_with(&imported.encrypted_token, &kr).unwrap(),
+            "tok-abc"
+        );
+        let dests = store.load_destinations().unwrap();
+        assert_eq!(
+            load_secret_with(&dests[0].encrypted_url, &kr).unwrap(),
+            "https://discord.com/api/webhooks/9/xyz"
         );
     }
 

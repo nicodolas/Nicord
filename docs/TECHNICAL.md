@@ -310,16 +310,28 @@ server name fetched once at engine start (`get_me` + `list_guilds`).
   a `kr:<entry>` keyring reference (no secret material in the
   file), or a machine blob. The `kr:` prefix can never collide
   with a blob: base64 output contains no `:`.
-- The machine key is derived from the machine ID + OS user, so a
-  config file copied to another machine cannot be decrypted
-  there. It is obfuscation against casual copying, not a
-  keyring — the keyring is the real protection where available.
-  Known limitation: the fallback key is a single SHA-256 with no
-  KDF stretching, and on Windows (no machine ID file) a fixed
-  constant stands in for the machine ID, so any local process
-  that knows the username can derive it. Treat blob-fallback
-  storage as protection against casual inspection only, never
-  as confidentiality against a local attacker.
+- The machine blob key is a random 32-byte KEK held in the OS
+  keyring itself under entry `machine-key` (on Windows that
+  entry lives in Credential Manager, so it is DPAPI-protected),
+  generated once on first use and reused afterwards. When the
+  keyring is unavailable or a write fails, a blob falls back to a
+  key derived from the machine ID + the real OS user id — the real
+  UID from `/proc/self/status` on Linux and from `getuid()` on
+  macOS (the `USER`/`USERNAME` env vars are only a last resort on
+  Linux when `/proc` is unreadable); on
+  Windows the machine ID is a fixed fallback constant (there is no
+  `/etc/machine-id`) and the user input is the `USERNAME` and
+  `COMPUTERNAME` environment variables, which any process can spoof
+  — so the Windows derived key is not a real OS identity binding —
+  and that fallback logs a loud
+  warning every time and is surfaced in the startup health report. The derived key
+  changed in PR-05 (it used to hash `USER`/`USERNAME`);
+  decryption tries the KEK first, then the current derived key,
+  then the pre-PR-05 derived key, so blobs written by older
+  versions still decrypt. Either way, treat blob-fallback storage as protection
+  against casual inspection only, never as confidentiality
+  against a local attacker; the keyring is the real protection
+  where available.
 - Error strings never carry credentials: reqwest errors are
   formatted with the URL stripped (`reqwest_error` in
   `discord.rs`), because reqwest appends the request URL — which
@@ -825,8 +837,9 @@ Send logs are history, not config, and are never exported.
 
 - **Portable** (default): secrets included, encrypted under a
   passphrase — PBKDF2-HMAC-SHA256, 600,000 iterations, AES-256-GCM
-  (`src/crypto.rs`, hand-written HMAC/PBKDF2, verified against RFC
-  4231 / RFC 6070 vectors). Use this to move to another machine.
+  (via the audited `pbkdf2` + `hmac` crates in `src/crypto.rs`,
+  verified against RFC 4231 / RFC 6070 vectors; key material is
+  wiped from RAM with `zeroize`). Use this to move to another machine.
   The file is a password vault: a weak passphrase means weak
   protection, and a forgotten passphrase means the file cannot
   be opened.

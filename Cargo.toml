@@ -27,6 +27,11 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # Crypto: AES-256-GCM token encryption
 aes-gcm = "0.10"
+# KDF: PBKDF2-HMAC-SHA256 via the audited `pbkdf2` crate (which uses
+# the audited `hmac` crate internally; PR-05 replaces the
+# hand-rolled HMAC/PBKDF2); zeroize wipes key material from RAM.
+pbkdf2 = "0.12"
+zeroize = "1"
 # Release signature verification (Ed25519 over SHA256SUMS.txt)
 ed25519-dalek = "2"
 base64 = "0.22"
@@ -48,6 +53,12 @@ keyring = "4.2.0"
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.20"
 winreg = "0.55"
+
+# Non-Linux Unix (macOS): the real user id comes from `getuid`
+# (A6-PR9-01) — there is no `/proc` there, and the `USER` /
+# `USERNAME` environment variables are spoofable (B2-D01).
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rand_chacha = "0.9"

@@ -2886,6 +2886,8 @@ dependencies = [
  "futures-util",
  "image",
  "keyring",
+ "libc",
+ "pbkdf2",
  "proptest",
  "rand 0.9.5",
  "rand_chacha",
@@ -2901,6 +2903,7 @@ dependencies = [
  "tray-icon",
  "uuid",
  "winreg",
+ "zeroize",
  "zip",
 ]
 
