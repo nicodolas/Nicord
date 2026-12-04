@@ -881,6 +881,20 @@ impl Store {
         for entry in logs {
             Self::insert_log_row(&tx, entry, &now)?;
         }
+        Self::increment_counters_in_tx(&tx, counter_names)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Advance template counters inside an open transaction
+    /// (shared by `record_send_with_logs` and
+    /// `record_manual_send`): one counter write per name, each
+    /// read + write under the same transaction so a crash cannot
+    /// leave a counter advanced without its send (B2-D07).
+    fn increment_counters_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        counter_names: &[String],
+    ) -> Result<(), String> {
         for name in counter_names {
             let key = Self::counter_key(name);
             let current: Option<String> = tx
@@ -900,6 +914,29 @@ impl Store {
                 params![key, next.to_string()],
             )
             .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Atomically record a manual/test send (B2-D07): advance the
+    /// template counters used by the send and insert its send-log
+    /// rows in ONE transaction, so a crash cannot advance a counter
+    /// without its log (or vice versa). Scheduled runs use
+    /// `record_send_with_logs` instead — the intent and
+    /// `last_run_at` ride in the same transaction there; manual
+    /// sends have no intent and never touch `last_run_at` (it
+    /// records the last *scheduled* time that fired).
+    pub fn record_manual_send(
+        &self,
+        counter_names: &[String],
+        logs: &[SendLogEntry],
+    ) -> Result<(), String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut db = self.db.lock().map_err(|e| e.to_string())?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        Self::increment_counters_in_tx(&tx, counter_names)?;
+        for entry in logs {
+            Self::insert_log_row(&tx, entry, &now)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
@@ -2044,6 +2081,62 @@ mod tests {
         assert_eq!(store.send_intent_status(id).as_deref(), Some("in_flight"));
         assert_eq!(store.load_scenarios().unwrap().len(), 0);
         assert_eq!(store.get_counter("day"), 1);
+    }
+
+    fn manual_send_entry() -> SendLogEntry {
+        SendLogEntry {
+            scenario_id: "scen-1".to_string(),
+            scenario_name: "test".to_string(),
+            channel_id: "111".to_string(),
+            status: "sent".to_string(),
+            detail: "manual send".to_string(),
+            message_id: "m1".to_string(),
+            destination_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn record_manual_send_advances_counters_and_logs_together() {
+        let store = Store::open_memory().unwrap();
+        store
+            .record_manual_send(&["day".to_string()], &[manual_send_entry()])
+            .unwrap();
+        assert_eq!(store.get_counter("day"), 2);
+        let rows = store
+            .query_logs(10, "", None, Some("scen-1"), None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "sent");
+        assert_eq!(rows[0].message_id, "m1");
+    }
+
+    #[test]
+    fn record_manual_send_failure_rolls_back_counters() {
+        // B2-D07: a failure mid-transaction must leave the counter
+        // untouched AND no log row behind — the old manual path
+        // incremented counters first and wrote logs after, so a
+        // log failure left an advanced counter with no send.
+        let store = Store::open_memory().unwrap();
+        // Fail the log insert (the last step of the transaction):
+        // a trigger on `send_logs` that aborts every insert.
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_log_insert BEFORE INSERT ON send_logs
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let err = store
+            .record_manual_send(&["day".to_string()], &[manual_send_entry()])
+            .unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        assert_eq!(store.get_counter("day"), 1);
+        let rows = store
+            .query_logs(10, "", None, Some("scen-1"), None)
+            .unwrap();
+        assert!(rows.is_empty());
     }
 
     #[test]
