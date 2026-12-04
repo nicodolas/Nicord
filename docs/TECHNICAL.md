@@ -846,10 +846,12 @@ Send logs are history, not config, and are never exported.
 - **Safe**: secrets omitted. Destinations arrive without URLs and
   disabled; the user re-enters credentials on the new machine.
   Safe for sharing a setup.
-- **Local**: stored secret values copied as-is (keyring
-  references or machine blobs). Restorable only on the same
-  machine. Used for the automatic backup taken before every
-  import.
+- **Local**: every secret is resolved and stored as a
+  machine-encrypted blob, never a bare keyring reference, so
+  restoring the backup brings back the secrets as they were when
+  backed up even after an import overwrote the keyring entries.
+  Restorable only on the same machine. Used for the automatic
+  backup taken before every import.
 
 Why this exists: secrets are stored machine-locally (OS-keyring
 references or blobs encrypted with a machine-tied key), so

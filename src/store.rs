@@ -606,6 +606,24 @@ impl Store {
     pub fn save_counters(&self, counters: &HashMap<String, u64>) -> Result<(), String> {
         let mut db = self.db.lock().map_err(|e| e.to_string())?;
         let tx = db.transaction().map_err(|e| e.to_string())?;
+        Self::replace_counters_in_tx(&tx, counters)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Replace the whole counter set inside an already-open
+    /// transaction: delete the old set, then write the new one.
+    /// Shared by `save_counters` and `replace_all` (B2-D04): the
+    /// import's counter write used to run as a second transaction
+    /// AFTER `replace_all` committed, so a failure there reported
+    /// the import as failed while the database was already
+    /// replaced — config.json (saved only on `Ok`) and the DB then
+    /// disagreed. Counters now land in the same transaction as the
+    /// tables, so either everything replaces or nothing does.
+    fn replace_counters_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        counters: &HashMap<String, u64>,
+    ) -> Result<(), String> {
         tx.execute("DELETE FROM meta WHERE key LIKE 'counter:%'", [])
             .map_err(|e| e.to_string())?;
         for (name, value) in counters {
@@ -615,7 +633,6 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         }
-        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -993,18 +1010,21 @@ impl Store {
         Ok((out, warnings))
     }
 
-    /// Replace ALL destinations, scenarios, and templates in a single
-    /// transaction: either the whole replacement lands or nothing
-    /// does. Used by config import, which replaces everything at
-    /// once. The SQL mirrors `save_destination` / `save_scenario` /
-    /// `save_template` (keep them in sync): upserts by id for
-    /// destinations/scenarios, fresh ids for templates. Deletion is
-    /// table-wide, so rows too corrupt to parse do not survive.
+    /// Replace ALL destinations, scenarios, templates, AND counters
+    /// in a single transaction: either the whole replacement lands
+    /// or nothing does. Used by config import, which replaces
+    /// everything at once. The SQL mirrors `save_destination` /
+    /// `save_scenario` / `save_template` (keep them in sync):
+    /// upserts by id for destinations/scenarios, fresh ids for
+    /// templates. Deletion is table-wide, so rows too corrupt to
+    /// parse do not survive. Counters ride in this transaction too
+    /// (B2-D04) — never as a second transaction after the commit.
     pub fn replace_all(
         &self,
         destinations: &[Destination],
         scenarios: &[Scenario],
         templates: &[crate::backup::TemplateEntry],
+        counters: &HashMap<String, u64>,
     ) -> Result<(), String> {
         let mut conn = self.db.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1047,6 +1067,11 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         }
+        // Counters replace with the rest of the setup, in this same
+        // transaction (B2-D04): a failure here rolls the tables back
+        // too, instead of reporting a failed import over an already
+        // replaced database.
+        Self::replace_counters_in_tx(&tx, counters)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -2038,7 +2063,9 @@ mod tests {
             .record_send_with_logs(&scenario, id, &[], &[])
             .unwrap();
         assert_eq!(store.send_intent_status(id).as_deref(), Some("done"));
-        store.replace_all(&[], &[scenario], &[]).unwrap();
+        store
+            .replace_all(&[], &[scenario], &[], &HashMap::new())
+            .unwrap();
         assert!(store.send_intent_status(id).is_none());
         // The imported run can be claimed fresh.
         assert!(store
@@ -2413,7 +2440,7 @@ mod tests {
         // An empty replacement removes everything, including rows too
         // corrupt to parse (the deletion is table-wide, not
         // load-then-delete).
-        store.replace_all(&[], &[], &[]).unwrap();
+        store.replace_all(&[], &[], &[], &HashMap::new()).unwrap();
         let count: i64 = store
             .db
             .lock()
@@ -2434,11 +2461,62 @@ mod tests {
                     name: "t2".to_string(),
                     content: "c2".to_string(),
                 }],
+                &HashMap::new(),
             )
             .unwrap();
         assert_eq!(store.load_destinations().unwrap().len(), 1);
         assert_eq!(store.load_scenarios().unwrap().len(), 1);
         assert_eq!(store.load_templates().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn replace_all_counter_failure_rolls_back_tables_too() {
+        // B2-D04: counters used to be written by a second transaction
+        // AFTER `replace_all` committed, so a counter failure reported
+        // the import as failed while the tables were already replaced.
+        // Counters now ride in the same transaction: a failure here
+        // must leave the old destinations AND the old counters in place.
+        let store = Store::open_memory().unwrap();
+        let old_dest = Destination::new("old");
+        store.save_destination(&old_dest).unwrap();
+        let mut old_counters = HashMap::new();
+        old_counters.insert("day".to_string(), 5);
+        store.save_counters(&old_counters).unwrap();
+        // Fail the counter write (the last step of the transaction):
+        // a trigger on `meta` that aborts every counter insert — the
+        // same technique as `record_send_failure_rolls_back_everything`.
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_counter_insert BEFORE INSERT ON meta
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let mut new_counters = HashMap::new();
+        new_counters.insert("day".to_string(), 9);
+        let err = store
+            .replace_all(&[Destination::new("new")], &[], &[], &new_counters)
+            .unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        // Nothing replaced: the old destination and the old counter
+        // both survive, so the caller can report failure truthfully.
+        assert_eq!(store.load_destinations().unwrap().len(), 1);
+        assert_eq!(store.load_destinations().unwrap()[0].name, "old");
+        assert_eq!(store.get_counter("day"), 5);
+        // And without the trigger, the same replacement lands whole.
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_counter_insert;")
+            .unwrap();
+        store
+            .replace_all(&[Destination::new("new")], &[], &[], &new_counters)
+            .unwrap();
+        assert_eq!(store.load_destinations().unwrap()[0].name, "new");
+        assert_eq!(store.get_counter("day"), 9);
     }
 
     #[test]
