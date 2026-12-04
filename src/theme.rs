@@ -23,8 +23,9 @@
 //!   font test pins coverage for the safe set; never add a new symbol
 //!   to a UI string without checking it renders.
 //!
-//! Palette: Discord blurple accent (#5865F2 → #7B61FF, matching the app
-//! icon) on Discord-like dark surfaces. No extra images, no animations,
+//! Palette: Figma accent #5B5BD6 (hover #4A4ACB) on light surfaces
+//! #F7F8FA; the dark palette keeps the Discord-like look (blurple
+//! #5865F2, matching the app icon). No extra images, no animations,
 //! so the app stays fast and light.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -102,32 +103,53 @@ pub const DARK_PALETTE: Palette = Palette {
     accent_hover: Color32::from_rgb(0x47, 0x52, 0xC4),
 };
 
-/// Light palette (Discord light surfaces, dark text). The status
-/// colors are darkened so small text stays readable on white.
+/// Light palette — the Figma design system ("Nicord — UI Redesign"):
+/// bg #F7F8FA, white cards, sunken #F3F4F6, accent #5B5BD6. Text and
+/// status colors are the Figma tokens, whose WCAG ratios were measured
+/// in FIGMA-UI-REVIEW.md (all pairs in `figma_light_pairs_meet_wcag_aa`
+/// meet AA 4.5:1). Fields with no Figma value yet keep the old
+/// Discord-light value; see the token PR body for the gap list.
 pub const LIGHT_PALETTE: Palette = Palette {
-    bg: Color32::from_rgb(0xF2, 0xF3, 0xF5),
+    bg: Color32::from_rgb(0xF7, 0xF8, 0xFA),
     sidebar_bg: Color32::from_rgb(0xE3, 0xE5, 0xE8),
     card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    surface_2: Color32::from_rgb(0xEB, 0xED, 0xEF),
+    surface_2: Color32::from_rgb(0xF3, 0xF4, 0xF6),
     card_border: Color32::from_rgb(0xC9, 0xCD, 0xD2),
     divider: Color32::from_rgb(0xD4, 0xD7, 0xDC),
     btn_bg: Color32::from_rgb(0xE3, 0xE5, 0xE8),
     btn_hover: Color32::from_rgb(0xD4, 0xD7, 0xDC),
     input_bg: Color32::from_rgb(0xE3, 0xE5, 0xE8),
-    text: Color32::from_rgb(0x06, 0x06, 0x07),
-    text_secondary: Color32::from_rgb(0x4E, 0x50, 0x58),
-    text_muted: Color32::from_rgb(0x6D, 0x6F, 0x78),
+    text: Color32::from_rgb(0x11, 0x18, 0x27),
+    text_secondary: Color32::from_rgb(0x6B, 0x72, 0x80),
+    text_muted: Color32::from_rgb(0x9C, 0xA3, 0xAF),
     danger: Color32::from_rgb(0xD9, 0x2D, 0x20),
     success: Color32::from_rgb(0x24, 0x80, 0x46),
     warning: Color32::from_rgb(0x9A, 0x6A, 0x00),
-    info: Color32::from_rgb(0x58, 0x65, 0xF2),
-    accent_hover: Color32::from_rgb(0x47, 0x52, 0xC4),
+    info: Color32::from_rgb(0x5B, 0x5B, 0xD6),
+    accent_hover: Color32::from_rgb(0x4A, 0x4A, 0xCB),
 };
 
-/// Discord blurple — primary accent (matches the app icon).
-pub const ACCENT: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
-/// Blurple gradient end (matches the app icon).
+/// Figma accent — primary accent (white on it is 5.37:1, AA).
+pub const ACCENT: Color32 = Color32::from_rgb(0x5B, 0x5B, 0xD6);
+/// Blurple gradient end (matches the app icon). Kept for the dark
+/// theme's hyperlink color, where the Figma accent would be too dim.
 pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x7B, 0x61, 0xFF);
+
+/// Figma Light `accent/soft` (#EEF0FE) — pale tint for accent chips,
+/// selected rows, and info boxes. Reserved for the screen PRs;
+/// `dead_code` is allowed until the first one uses it.
+#[allow(dead_code)]
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xFE);
+/// Figma Light `danger/soft` (#FDECEC) — pale tint for danger boxes.
+#[allow(dead_code)]
+pub const DANGER_SOFT: Color32 = Color32::from_rgb(0xFD, 0xEC, 0xEC);
+/// Figma Light `info/soft` (#EAF2FE) — pale tint for info boxes.
+#[allow(dead_code)]
+pub const INFO_SOFT: Color32 = Color32::from_rgb(0xEA, 0xF2, 0xFE);
+/// Figma Light `info/text-strong` (#1D4ED8) — strong info text, e.g.
+/// the "Sắp tới" badge (P3-05: was off-token before this PR).
+#[allow(dead_code)]
+pub const INFO_STRONG: Color32 = Color32::from_rgb(0x1D, 0x4E, 0xD8);
 
 pub const WHITE: Color32 = Color32::WHITE;
 
@@ -359,6 +381,12 @@ fn apply_visuals(style: &mut Style, semibold_ok: bool, choice: ThemeChoice, scal
         TextStyle::Name("BigNumber".into()),
         FontId::new(28.0 * scale, heading_family),
     );
+    // Micro (Figma type scale, P3-03): 11px, only for ALL-CAPS labels
+    // with letter-spacing — never for readable body text.
+    style.text_styles.insert(
+        TextStyle::Name("Micro".into()),
+        FontId::new(11.0 * scale, FontFamily::Proportional),
+    );
 
     // -- Spacing ------------------------------------------------------------
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);
@@ -384,7 +412,13 @@ fn apply_visuals(style: &mut Style, semibold_ok: bool, choice: ThemeChoice, scal
     v.code_bg_color = p.input_bg;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.danger;
-    v.hyperlink_color = ACCENT_LIGHT;
+    // Links use the Figma accent in Light (5.37:1 on white); in Dark
+    // the Figma accent would be too dim, so keep the lighter blurple.
+    v.hyperlink_color = if choice == ThemeChoice::Dark {
+        ACCENT_LIGHT
+    } else {
+        ACCENT
+    };
     v.selection = Selection {
         bg_fill: ACCENT,
         stroke: Stroke::new(1.0_f32, WHITE),
@@ -420,13 +454,30 @@ fn apply_visuals(style: &mut Style, semibold_ok: bool, choice: ThemeChoice, scal
 // Layout helpers (shared by all screens)
 // ---------------------------------------------------------------------------
 
+/// Figma Card corner radius (Code Connect: bo 12–16 → chọn 12).
+pub const CARD_CORNER_RADIUS: u8 = 12;
+
+/// One-layer card shadow approximating the Figma 2-layer shadow
+/// (`0 2px 8px + 0 1px 2px rgba(18,23,41,0.05)`); egui has a single
+/// shadow layer, so the review accepts one 8px-blur layer at low
+/// alpha (FIGMA-UI-REVIEW.md §4).
+fn card_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_rgba_premultiplied(18, 23, 41, 13),
+    }
+}
+
 /// Rounded card frame: theme surface, subtle border, generous padding.
 pub fn card_frame() -> egui::Frame {
     let p = palette();
     egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.card_border))
-        .corner_radius(10)
+        .corner_radius(CARD_CORNER_RADIUS)
+        .shadow(card_shadow())
         .inner_margin(14)
 }
 
@@ -437,7 +488,8 @@ pub fn slim_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.card_border))
-        .corner_radius(10)
+        .corner_radius(CARD_CORNER_RADIUS)
+        .shadow(card_shadow())
         .inner_margin(10)
 }
 
@@ -447,7 +499,8 @@ pub fn danger_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.danger))
-        .corner_radius(10)
+        .corner_radius(CARD_CORNER_RADIUS)
+        .shadow(card_shadow())
         .inner_margin(14)
 }
 
@@ -529,7 +582,7 @@ pub fn nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respons
 pub fn group_label(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
-            .size(11.0)
+            .text_style(TextStyle::Name("Micro".into()))
             .color(palette().text_muted)
             .strong(),
     );
@@ -646,7 +699,8 @@ pub fn inspector_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(p.surface_2)
         .stroke(Stroke::new(1.0_f32, p.card_border))
-        .corner_radius(10)
+        .corner_radius(CARD_CORNER_RADIUS)
+        .shadow(card_shadow())
         .inner_margin(12)
 }
 
@@ -846,6 +900,139 @@ mod tests {
                     "bundled font {font_id:?} is missing glyph {ch:?}"
                 );
             }
+        });
+    }
+
+    /// Test-only WCAG 2.x relative-luminance helper: pins the contrast
+    /// ratios the Figma review measured, so a later palette tweak that
+    /// drops a pair below AA 4.5:1 fails loudly here instead of
+    /// silently shipping unreadable text.
+    fn linear_channel(c: u8) -> f64 {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let luminance = |c: Color32| {
+            0.2126 * linear_channel(c.r())
+                + 0.7152 * linear_channel(c.g())
+                + 0.0722 * linear_channel(c.b())
+        };
+        let (hi, lo) = if luminance(a) > luminance(b) {
+            (luminance(a), luminance(b))
+        } else {
+            (luminance(b), luminance(a))
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn light_palette_matches_figma_tokens() {
+        // FIGMA-UI-REVIEW.md §1–§2: Light bg #F7F8FA, card trắng,
+        // ô chìm #F3F4F6, accent #5B5BD6, accent/hover #4A4ACB,
+        // text #111827, secondary #6B7280, muted #9CA3AF (chỉ dùng
+        // cho trang trí/chữ lớn), danger #D92D20, info #5B5BD6.
+        assert_eq!(LIGHT_PALETTE.bg, Color32::from_rgb(0xF7, 0xF8, 0xFA));
+        assert_eq!(LIGHT_PALETTE.card, Color32::WHITE);
+        assert_eq!(LIGHT_PALETTE.surface_2, Color32::from_rgb(0xF3, 0xF4, 0xF6));
+        assert_eq!(LIGHT_PALETTE.text, Color32::from_rgb(0x11, 0x18, 0x27));
+        assert_eq!(
+            LIGHT_PALETTE.text_secondary,
+            Color32::from_rgb(0x6B, 0x72, 0x80)
+        );
+        assert_eq!(
+            LIGHT_PALETTE.text_muted,
+            Color32::from_rgb(0x9C, 0xA3, 0xAF)
+        );
+        assert_eq!(LIGHT_PALETTE.danger, Color32::from_rgb(0xD9, 0x2D, 0x20));
+        assert_eq!(LIGHT_PALETTE.info, Color32::from_rgb(0x5B, 0x5B, 0xD6));
+        assert_eq!(
+            LIGHT_PALETTE.accent_hover,
+            Color32::from_rgb(0x4A, 0x4A, 0xCB)
+        );
+        assert_eq!(ACCENT, Color32::from_rgb(0x5B, 0x5B, 0xD6));
+        assert_eq!(ACCENT_LIGHT, Color32::from_rgb(0x7B, 0x61, 0xFF)); // giữ nguyên
+                                                                       // Const token mới (P3-05 + §1): accent/soft, danger/soft,
+                                                                       // info/soft, info/text-strong.
+        assert_eq!(ACCENT_SOFT, Color32::from_rgb(0xEE, 0xF0, 0xFE));
+        assert_eq!(DANGER_SOFT, Color32::from_rgb(0xFD, 0xEC, 0xEC));
+        assert_eq!(INFO_SOFT, Color32::from_rgb(0xEA, 0xF2, 0xFE));
+        assert_eq!(INFO_STRONG, Color32::from_rgb(0x1D, 0x4E, 0xD8));
+    }
+
+    #[test]
+    fn figma_light_pairs_meet_wcag_aa() {
+        // 4 cặp đã đo trong FIGMA-UI-REVIEW.md, đều phải đạt AA 4.5:1:
+        // text #111827 trên bg #F7F8FA; #6B7280 trên trắng 4.83:1;
+        // trắng trên danger #D92D20 4.83:1; trắng trên accent #5B5BD6 5.37:1.
+        assert!(contrast_ratio(LIGHT_PALETTE.text, LIGHT_PALETTE.bg) >= 4.5);
+        assert!(contrast_ratio(LIGHT_PALETTE.text_secondary, Color32::WHITE) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, LIGHT_PALETTE.danger) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, ACCENT) >= 4.5);
+    }
+
+    #[test]
+    fn apply_theme_light_uses_figma_accent_for_links() {
+        let _guard = lock_palette_for_test();
+        let ctx = egui::Context::default();
+        // Light: link dùng accent Figma #5B5BD6 (5.37:1 trên trắng, xem review §1).
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Light, UiScale::Medium);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert_eq!(ctx.style().visuals.hyperlink_color, ACCENT);
+        });
+        // Dark: giữ #7B61FF cũ cho dễ đọc trên nền tối.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert_eq!(ctx.style().visuals.hyperlink_color, ACCENT_LIGHT);
+        });
+        assert_eq!(palette(), DARK_PALETTE);
+    }
+
+    #[test]
+    fn text_styles_match_figma_scale() {
+        // Type scale Figma: Heading 24 / Section 17 / Body 15 / Small 13 /
+        // BigNumber 28; Micro 11 chỉ cho nhãn viết hoa (P3-03).
+        let _guard = lock_palette_for_test();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Light, UiScale::Medium);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let s = &ctx.style().text_styles;
+            assert_eq!(s[&TextStyle::Heading].size, 24.0);
+            assert_eq!(s[&TextStyle::Name("SectionTitle".into())].size, 17.0);
+            assert_eq!(s[&TextStyle::Body].size, 15.0);
+            assert_eq!(s[&TextStyle::Small].size, 13.0);
+            assert_eq!(s[&TextStyle::Name("BigNumber".into())].size, 28.0);
+            assert_eq!(s[&TextStyle::Name("Micro".into())].size, 11.0);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
+        });
+    }
+
+    #[test]
+    fn card_frame_uses_figma_card_token() {
+        // Code Connect: Card bo 12–16 + bóng mềm (FIGMA-WORKFLOW.md §4).
+        let _guard = lock_palette_for_test();
+        let _ = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Light, UiScale::Medium);
+        });
+        let frame = card_frame();
+        assert_eq!(frame.corner_radius, CornerRadius::same(CARD_CORNER_RADIUS));
+        assert_eq!(CARD_CORNER_RADIUS, 12);
+        assert_eq!(frame.shadow, card_shadow());
+        assert_eq!(frame.fill, LIGHT_PALETTE.card);
+        let _ = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
         });
     }
 }
