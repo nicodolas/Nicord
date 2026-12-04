@@ -18,9 +18,12 @@
 //! - `safe`: secrets omitted (destinations arrive without URLs,
 //!   token/webhook fields empty). For sharing a setup or a public
 //!   backup. The user re-enters credentials on the other machine.
-//! - `local`: stored secret values copied as-is (keyring
-//!   references or machine blobs). Only restorable on the SAME
-//!   machine. Used for the automatic backup taken before an import
+//! - `local`: every secret is resolved and stored as a
+//!   machine-encrypted blob (B2-D02) — never a bare `kr:`
+//!   reference, so restoring the backup brings back the secrets
+//!   as they were when backed up, even after an import overwrote
+//!   the keyring entries. Only restorable on the SAME machine.
+//!   Used for the automatic backup taken before an import
 //!   replaces the current config.
 //!
 //! What is exported: AppConfig (minus secrets, which live in the
@@ -41,7 +44,7 @@ use crate::{
     destination::Destination,
     scenario::Scenario,
     secret_store::{
-        destination_entry, encrypt_machine_blob_with, load_secret, store_secret_with, Keyring,
+        destination_entry, encrypt_machine_blob_with, load_secret_with, store_secret_with, Keyring,
         OsKeyring, ENTRY_ACCOUNT_TOKEN, ENTRY_LEGACY_WEBHOOK,
     },
     store::{AppConfig, Store, WebhookHealth},
@@ -157,6 +160,19 @@ fn build_export_with_iterations(
     passphrase: &str,
     iterations: u32,
 ) -> Result<(ExportFile, Vec<String>), String> {
+    build_export_with_iterations_with(store, config, mode, passphrase, iterations, &OsKeyring)
+}
+
+/// Build an export with an explicit KDF iteration count and an
+/// injectable keyring (tests use a mock).
+fn build_export_with_iterations_with(
+    store: &Store,
+    config: &AppConfig,
+    mode: ExportMode,
+    passphrase: &str,
+    iterations: u32,
+    kr: &dyn Keyring,
+) -> Result<(ExportFile, Vec<String>), String> {
     if mode == ExportMode::Portable && passphrase.is_empty() {
         return Err("cần mật khẩu cho file xuất portable".into());
     }
@@ -166,7 +182,7 @@ fn build_export_with_iterations(
     app_config.encrypted_webhook_url.clear();
 
     let (destinations, mut load_warnings) = store.load_destinations_with_warnings()?;
-    let (scenarios, scenario_warnings) = store.load_scenarios_with_warnings()?;
+    let (mut scenarios, scenario_warnings) = store.load_scenarios_with_warnings()?;
     load_warnings.extend(scenario_warnings);
     let templates = store
         .load_templates()?
@@ -187,12 +203,34 @@ fn build_export_with_iterations(
             (None, stripped)
         }
         ExportMode::Local => {
-            // Machine-encrypted values copied as-is (same machine
-            // restore only). Secrets block is not needed: the values
-            // stay in their original fields.
-            app_config.encrypted_token = config.encrypted_token.clone();
-            app_config.encrypted_webhook_url = config.encrypted_webhook_url.clone();
-            (None, destinations)
+            // B2-D02: snapshot every secret as a machine-encrypted
+            // blob — never a bare `kr:` reference. The old code
+            // copied the stored values as-is, so a local backup
+            // held only references; after an import overwrote the
+            // keyring entries, restoring that backup resolved the
+            // references to the NEW secrets instead of the ones
+            // that were backed up. The secrets block is not needed:
+            // the blob values stay in their original fields.
+            // A secret that cannot be resolved fails the export
+            // loudly (like portable mode): a backup that cannot
+            // restore its secrets would be a false safety net.
+            app_config.encrypted_token =
+                local_snapshot(&config.encrypted_token, kr, "token tài khoản")?;
+            app_config.encrypted_webhook_url =
+                local_snapshot(&config.encrypted_webhook_url, kr, "webhook URL")?;
+            let mut snapshotted = Vec::with_capacity(destinations.len());
+            for mut d in destinations {
+                d.encrypted_url = local_snapshot(
+                    &d.encrypted_url,
+                    kr,
+                    &format!("đích đến '{}'", d.display_name()),
+                )?;
+                snapshotted.push(d);
+            }
+            for s in scenarios.iter_mut() {
+                snapshot_scenario_api_urls(s, kr)?;
+            }
+            (None, snapshotted)
         }
         ExportMode::Portable => {
             let salt = random_salt();
@@ -202,12 +240,14 @@ fn build_export_with_iterations(
             // (e.g. copied from another machine) is exported empty
             // with a warning in the report — never as a broken blob.
             let mut warnings = Vec::new();
-            let token = portable_reencrypt(&config.encrypted_token, &key, &mut warnings, "token");
+            let token =
+                portable_reencrypt(&config.encrypted_token, &key, &mut warnings, "token", kr);
             let webhook_url = portable_reencrypt(
                 &config.encrypted_webhook_url,
                 &key,
                 &mut warnings,
                 "webhook URL",
+                kr,
             );
             let mut ported = Vec::with_capacity(destinations.len());
             for mut d in destinations {
@@ -220,6 +260,7 @@ fn build_export_with_iterations(
                     &key,
                     &mut warnings,
                     &format!("đích đến '{}'", d.display_name()),
+                    kr,
                 );
                 d.encrypted_url = re;
                 ported.push(d);
@@ -271,17 +312,65 @@ fn portable_reencrypt(
     key: &[u8; 32],
     warnings: &mut Vec<String>,
     what: &str,
+    kr: &dyn Keyring,
 ) -> String {
     if stored.trim().is_empty() {
         return String::new();
     }
-    match load_secret(stored).and_then(|plain| encrypt_with_key(key, &plain)) {
+    match load_secret_with(stored, kr).and_then(|plain| encrypt_with_key(key, &plain)) {
         Ok(re) => re,
         Err(_) => {
             warnings.push(what.to_string());
             String::new()
         }
     }
+}
+
+/// Resolve one stored secret and re-encrypt it as a machine blob
+/// (B2-D02): a local backup must hold the secret itself, never a
+/// bare `kr:` reference — after an import overwrites the keyring
+/// entry, a backup holding only the reference restores the NEW
+/// secret, not the one that was backed up. Empty input stays empty.
+/// A secret that cannot be resolved fails loudly, like portable
+/// mode: writing a backup that cannot restore its secrets would be
+/// a false safety net. The plaintext is `Zeroizing` (B2-D13): it is
+/// wiped as soon as the blob is formed.
+fn local_snapshot(stored: &str, kr: &dyn Keyring, what: &str) -> Result<String, String> {
+    if stored.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let plain = Zeroizing::new(
+        load_secret_with(stored, kr)
+            .map_err(|e| format!("không đọc được secret của {what} để sao lưu: {e}"))?,
+    );
+    encrypt_machine_blob_with(&plain, kr)
+        .map_err(|e| format!("không mã hoá được secret của {what} để sao lưu: {e}"))
+}
+
+/// Snapshot every Call API node's URL reference in one scenario
+/// into a machine blob (B2-D02): the node config holds a `kr:`
+/// reference, and the pre-import backup must restore the URL the
+/// scenario had when backed up — not whatever the entry holds
+/// after an import overwrites it. Only the `url_ref` field is
+/// rewritten, in place, so no other node config is touched. A blob
+/// is a valid stored form for `url_ref` (see `ApiCallConfig`:
+/// "`kr:` ref or encrypted blob").
+fn snapshot_scenario_api_urls(s: &mut Scenario, kr: &dyn Keyring) -> Result<(), String> {
+    use crate::scenario::{ApiCallConfig, NodeKind};
+    for node in s.nodes.iter_mut() {
+        if node.kind != NodeKind::UtilityCallApi {
+            continue;
+        }
+        let url_ref = ApiCallConfig::from_node(node).url_ref;
+        if url_ref.trim().is_empty() {
+            continue;
+        }
+        let blob = local_snapshot(&url_ref, kr, &format!("bước lấy dữ liệu '{}'", node.id))?;
+        if let Some(obj) = node.config.as_object_mut() {
+            obj.insert("url_ref".to_string(), serde_json::Value::String(blob));
+        }
+    }
+    Ok(())
 }
 
 /// Serialize an export file to pretty JSON.
@@ -430,12 +519,18 @@ enum SecretSlot {
 ///    entry there, but no secret entry is written and the database
 ///    is untouched, so a failure here leaves no user secret behind.
 /// 2. Atomic database replacement: one transaction replaces all
-///    three tables (see `Store::replace_all`).
+///    three tables plus the counters (B2-D04, see
+///    `Store::replace_all`).
 /// 3. Best-effort keyring upgrade (portable mode only): each secret
 ///    is stored under its keyring entry and the row/config field is
 ///    updated to the returned form. A failure here keeps the blob
 ///    form with a warning — it can never fail the import, because
 ///    the database already holds valid stored forms.
+/// 4. Best-effort keyring cleanup (B2-D14): keyring entries the old
+///    state referenced but the new state does not are deleted, so an
+///    import cannot leave replaced secrets lingering in the OS
+///    keyring forever. A failure to list the old state only warns
+///    and skips the cleanup — it never fails the import.
 ///
 /// The previous code stored config secrets into the keyring BEFORE
 /// the ceiling check and the database replacement, so a rejected
@@ -692,14 +787,29 @@ fn apply_import_with(
     }
 
     // Phase 2: atomic replacement. One transaction replaces all
-    // three tables, so a failure mid-way cannot leave a
-    // half-replaced database. Deletion is table-wide, not
+    // three tables plus the counters, so a failure mid-way cannot
+    // leave a half-replaced database. Deletion is table-wide, not
     // load-then-delete: rows too corrupt to parse must not survive
-    // a "replace everything" import.
-    store.replace_all(&imported_dests, &imported_scenarios, &imported_templates)?;
-    // Counters replace with the rest of the setup (same phase: a
-    // DB error here fails the import before any secret is stored).
-    store.save_counters(&file.counters)?;
+    // a "replace everything" import. The old keyring entries are
+    // listed BEFORE the replacement (B2-D14): after it, the old
+    // rows are gone and there is nothing left to list.
+    let old_entries = match list_import_replaced_entries(store) {
+        Ok(entries) => Some(entries),
+        Err(e) => {
+            // Best-effort hygiene only: the import itself does not
+            // depend on the cleanup, so warn and carry on without it.
+            report.warnings.push(format!(
+                "Không liệt kê được secret cũ để dọn sau khi nhập ({e}) — các mục khóa cũ có thể còn sót lại trong khóa hệ thống."
+            ));
+            None
+        }
+    };
+    store.replace_all(
+        &imported_dests,
+        &imported_scenarios,
+        &imported_templates,
+        &file.counters,
+    )?;
     report.destinations_imported = imported_dests.len();
     report.scenarios_imported = imported_scenarios.len();
     report.templates_imported = imported_templates.len();
@@ -748,10 +858,91 @@ fn apply_import_with(
         }
     }
 
+    // Phase 4: keyring cleanup (B2-D14). The import replaced the
+    // whole setup, so any keyring entry the OLD state referenced
+    // but the NEW state does not is orphaned: delete it, so a
+    // replaced secret does not linger in the OS keyring forever.
+    // Runs after phase 3, against the final stored forms — a
+    // portable secret upgraded to a `kr:` reference in phase 3
+    // still counts as referenced. Best-effort: `delete_secret`
+    // ignores errors, and a missing entry is a no-op. The machine
+    // KEK entry is never listed here, so blobs are never orphaned
+    // by this cleanup.
+    if let Some(old) = old_entries {
+        let referenced = referenced_keyring_entries(&config, &imported_dests, &imported_scenarios);
+        for stored in old {
+            if !referenced.contains(&stored) {
+                crate::secret_store::delete_secret_with(&stored, kr);
+            }
+        }
+    }
+
     // Mark migration done: the imported state IS the destination
     // state (no legacy migration should run over it).
     config.destinations_migrated = true;
     Ok((config, report))
+}
+
+/// Keyring entries (as stored forms, e.g. `kr:destination:<id>`)
+/// the CURRENT state may reference, listed before an import
+/// replaces it (B2-D14): one per destination row, one per Call API
+/// node's URL reference, plus the two fixed config entries. The
+/// machine KEK entry is deliberately NOT listed: it backs every
+/// machine blob, old and new, and must never be deleted here.
+/// Rows too corrupt to parse cannot be listed — their entries are
+/// left alone (the import still replaces the rows).
+fn list_import_replaced_entries(store: &Store) -> Result<Vec<String>, String> {
+    let mut entries = Vec::new();
+    let (dests, _) = store.load_destinations_with_warnings()?;
+    for d in &dests {
+        entries.push(format!("kr:{}", destination_entry(&d.id)));
+    }
+    let (scenarios, _) = store.load_scenarios_with_warnings()?;
+    for s in &scenarios {
+        for n in &s.nodes {
+            if n.kind != crate::scenario::NodeKind::UtilityCallApi {
+                continue;
+            }
+            let url_ref = crate::scenario::ApiCallConfig::from_node(n).url_ref;
+            if url_ref.starts_with("kr:") && url_ref.len() > 3 {
+                entries.push(url_ref);
+            }
+        }
+    }
+    entries.push(format!("kr:{ENTRY_ACCOUNT_TOKEN}"));
+    entries.push(format!("kr:{ENTRY_LEGACY_WEBHOOK}"));
+    Ok(entries)
+}
+
+/// Keyring entries (as stored forms) the IMPORTED state still
+/// references, from the stored forms that survived phase 3: a
+/// `kr:` reference names its entry; a blob or an empty value
+/// references nothing.
+fn referenced_keyring_entries(
+    config: &AppConfig,
+    dests: &[Destination],
+    scenarios: &[Scenario],
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut add = |stored: &str| {
+        if stored.starts_with("kr:") && stored.len() > 3 {
+            out.insert(stored.to_string());
+        }
+    };
+    add(&config.encrypted_token);
+    add(&config.encrypted_webhook_url);
+    for d in dests {
+        add(&d.encrypted_url);
+    }
+    for s in scenarios {
+        for n in &s.nodes {
+            if n.kind != crate::scenario::NodeKind::UtilityCallApi {
+                continue;
+            }
+            add(&crate::scenario::ApiCallConfig::from_node(n).url_ref);
+        }
+    }
+    out
 }
 
 /// Decrypt a portable-encrypted value to plaintext. Empty input
@@ -808,6 +999,7 @@ pub fn read_import_file(path: &std::path::Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::crypto::encrypt_token;
+    use crate::secret_store::{api_url_entry, load_secret};
 
     fn test_store() -> Store {
         Store::open_memory().unwrap()
@@ -1199,5 +1391,221 @@ mod tests {
         assert_eq!(file.format, EXPORT_FORMAT);
         assert_eq!(file.version, EXPORT_VERSION);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Shared setup for the B2-D02 / B2-D14 tests: a store whose
+    /// secrets all live in the (mock) keyring as `kr:` references —
+    /// the state the old code backed up as dangling references.
+    /// Returns (store, config, destination id, api node id).
+    fn keyring_backed_state(
+        kr: &crate::secret_store::MockKeyring,
+    ) -> (Store, AppConfig, String, String) {
+        let store = test_store();
+        let cfg = AppConfig {
+            encrypted_token: store_secret_with(ENTRY_ACCOUNT_TOKEN, "tok-old", kr).unwrap(),
+            encrypted_webhook_url: store_secret_with(
+                ENTRY_LEGACY_WEBHOOK,
+                "https://discord.com/api/webhooks/1/old",
+                kr,
+            )
+            .unwrap(),
+            ..AppConfig::default()
+        };
+        let mut d = Destination::new("D1");
+        d.encrypted_url = store_secret_with(
+            &destination_entry(&d.id),
+            "https://discord.com/api/webhooks/9/old",
+            kr,
+        )
+        .unwrap();
+        let dest_id = d.id.clone();
+        store.save_destination(&d).unwrap();
+        let mut node = crate::scenario::Node::new(crate::scenario::NodeKind::UtilityCallApi);
+        let node_id = node.id.clone();
+        node.config = serde_json::json!({
+            "url_ref": store_secret_with(&api_url_entry(&node_id), "https://api.example.com/old?k=1", kr).unwrap(),
+            "variable": "temp",
+            "field_path": "weather.temp",
+            "timeout_secs": 10
+        });
+        let mut s = Scenario::new("S1");
+        s.channel_id = "111".to_string();
+        s.nodes.push(node);
+        store.save_scenario(&s).unwrap();
+        (store, cfg, dest_id, node_id)
+    }
+
+    #[test]
+    fn local_export_snapshots_keyring_secrets_as_blobs() {
+        use crate::secret_store::{load_secret_with, MockKeyring};
+        let kr = MockKeyring::new(true);
+        let (store, cfg, dest_id, node_id) = keyring_backed_state(&kr);
+        let (file, warnings) =
+            build_export_with_iterations_with(&store, &cfg, ExportMode::Local, "", 1000, &kr)
+                .unwrap();
+        assert!(warnings.is_empty());
+        // No bare `kr:` reference anywhere in the file: every secret
+        // is a machine blob now.
+        let json = export_to_json(&file).unwrap();
+        assert!(
+            !json.contains("kr:"),
+            "backup still holds a keyring reference: {json}"
+        );
+        // ...but each blob still resolves to the old secret.
+        assert_eq!(
+            load_secret_with(&file.app_config.encrypted_token, &kr).unwrap(),
+            "tok-old"
+        );
+        assert_eq!(
+            load_secret_with(&file.app_config.encrypted_webhook_url, &kr).unwrap(),
+            "https://discord.com/api/webhooks/1/old"
+        );
+        assert_eq!(file.destinations.len(), 1);
+        assert_eq!(file.destinations[0].id, dest_id);
+        assert_eq!(
+            load_secret_with(&file.destinations[0].encrypted_url, &kr).unwrap(),
+            "https://discord.com/api/webhooks/9/old"
+        );
+        let api = file.scenarios[0]
+            .nodes
+            .iter()
+            .find(|n| n.kind == crate::scenario::NodeKind::UtilityCallApi)
+            .expect("api node");
+        assert_eq!(api.id, node_id);
+        assert_eq!(
+            load_secret_with(&crate::scenario::ApiCallConfig::from_node(api).url_ref, &kr).unwrap(),
+            "https://api.example.com/old?k=1"
+        );
+    }
+
+    #[test]
+    fn pre_import_backup_restores_old_secrets_after_import() {
+        use crate::secret_store::{load_secret_with, Keyring, MockKeyring};
+        let kr = MockKeyring::new(true);
+        let (store, cfg, dest_id, node_id) = keyring_backed_state(&kr);
+        // The pre-import backup, taken while the old secrets are live.
+        let (backup, _) =
+            build_export_with_iterations_with(&store, &cfg, ExportMode::Local, "", 1000, &kr)
+                .unwrap();
+        // A portable import of NEW secrets overwrites the keyring
+        // entries (phase 3 stores them under the same names).
+        let new_cfg = AppConfig {
+            encrypted_token: encrypt_token("tok-new").unwrap(),
+            encrypted_webhook_url: encrypt_token("https://discord.com/api/webhooks/1/new").unwrap(),
+            ..AppConfig::default()
+        };
+        let mut new_dest = Destination::new("D1");
+        new_dest.id = dest_id.clone();
+        new_dest.encrypted_url = encrypt_token("https://discord.com/api/webhooks/9/new").unwrap();
+        let new_store = test_store();
+        new_store.save_destination(&new_dest).unwrap();
+        let (new_file, _) = build_export_with_iterations(
+            &new_store,
+            &new_cfg,
+            ExportMode::Portable,
+            "correct horse",
+            1000,
+        )
+        .unwrap();
+        let (imported, _) = apply_import_with(&store, &new_file, "correct horse", &kr).unwrap();
+        assert_eq!(
+            load_secret_with(&imported.encrypted_token, &kr).unwrap(),
+            "tok-new"
+        );
+        assert_eq!(kr.get(ENTRY_ACCOUNT_TOKEN).unwrap(), "tok-new");
+        // The API URL entry is overwritten the way the UI does it
+        // when the user re-enters a URL (an import never writes
+        // api-url entries itself).
+        kr.set(&api_url_entry(&node_id), "https://api.example.com/new?k=2")
+            .unwrap();
+        // Restoring the pre-import backup brings the OLD secrets back
+        // — with the old code the backup held only `kr:` references,
+        // so this restore resolved them to the NEW secrets instead.
+        let (restored, _) = apply_import_with(&store, &backup, "", &kr).unwrap();
+        assert_eq!(
+            load_secret_with(&restored.encrypted_token, &kr).unwrap(),
+            "tok-old"
+        );
+        assert_eq!(
+            load_secret_with(&restored.encrypted_webhook_url, &kr).unwrap(),
+            "https://discord.com/api/webhooks/1/old"
+        );
+        let dests = store.load_destinations().unwrap();
+        assert_eq!(dests.len(), 1);
+        assert_eq!(
+            load_secret_with(&dests[0].encrypted_url, &kr).unwrap(),
+            "https://discord.com/api/webhooks/9/old"
+        );
+        let scenarios = store.load_scenarios().unwrap();
+        assert_eq!(scenarios.len(), 1);
+        let api = scenarios[0]
+            .nodes
+            .iter()
+            .find(|n| n.kind == crate::scenario::NodeKind::UtilityCallApi)
+            .expect("api node");
+        assert_eq!(
+            load_secret_with(&crate::scenario::ApiCallConfig::from_node(api).url_ref, &kr).unwrap(),
+            "https://api.example.com/old?k=1"
+        );
+    }
+
+    #[test]
+    fn import_deletes_orphaned_keyring_entries() {
+        use crate::secret_store::MockKeyring;
+        let kr = MockKeyring::new(true);
+        let (store, _cfg, dest_id, node_id) = keyring_backed_state(&kr);
+        assert!(kr.contains(ENTRY_ACCOUNT_TOKEN));
+        assert!(kr.contains(ENTRY_LEGACY_WEBHOOK));
+        assert!(kr.contains(&destination_entry(&dest_id)));
+        assert!(kr.contains(&api_url_entry(&node_id)));
+        // The machine KEK must survive any cleanup: every blob
+        // depends on it.
+        let _ = crate::secret_store::encrypt_machine_blob_with("probe", &kr);
+        assert!(kr.contains(crate::secret_store::ENTRY_MACHINE_KEK));
+        // Import a file that drops everything: no destinations, no
+        // scenarios, no config secrets.
+        let empty = test_store();
+        let (file, _) = build_export(&empty, &AppConfig::default(), ExportMode::Safe, "").unwrap();
+        let (_, report) = apply_import_with(&store, &file, "", &kr).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(!kr.contains(ENTRY_ACCOUNT_TOKEN));
+        assert!(!kr.contains(ENTRY_LEGACY_WEBHOOK));
+        assert!(!kr.contains(&destination_entry(&dest_id)));
+        assert!(!kr.contains(&api_url_entry(&node_id)));
+        assert!(kr.contains(crate::secret_store::ENTRY_MACHINE_KEK));
+        assert!(store.load_destinations().unwrap().is_empty());
+        assert!(store.load_scenarios().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_keeps_keyring_entries_still_referenced() {
+        use crate::secret_store::{load_secret_with, MockKeyring};
+        let kr = MockKeyring::new(true);
+        let (store, cfg, dest_id, node_id) = keyring_backed_state(&kr);
+        // An old-format file that still references the same entries:
+        // the destination keeps its `kr:` URL and the config keeps
+        // its `kr:` token, so those entries must survive the import.
+        let (mut file, _) =
+            build_export_with_iterations_with(&store, &cfg, ExportMode::Local, "", 1000, &kr)
+                .unwrap();
+        file.destinations[0].encrypted_url = format!("kr:{}", destination_entry(&dest_id));
+        file.app_config.encrypted_token = format!("kr:{ENTRY_ACCOUNT_TOKEN}");
+        let (imported, _) = apply_import_with(&store, &file, "", &kr).unwrap();
+        assert_eq!(
+            imported.encrypted_token,
+            format!("kr:{ENTRY_ACCOUNT_TOKEN}")
+        );
+        assert!(kr.contains(ENTRY_ACCOUNT_TOKEN));
+        assert!(kr.contains(&destination_entry(&dest_id)));
+        assert_eq!(
+            load_secret_with(&imported.encrypted_token, &kr).unwrap(),
+            "tok-old"
+        );
+        // The webhook and api-url entries are NOT referenced by the
+        // file (the local export snapshotted them to blobs), so they
+        // are deleted; the KEK entry survives.
+        assert!(!kr.contains(ENTRY_LEGACY_WEBHOOK));
+        assert!(!kr.contains(&api_url_entry(&node_id)));
+        assert!(kr.contains(crate::secret_store::ENTRY_MACHINE_KEK));
     }
 }

@@ -95,9 +95,12 @@ Modes:
   to another machine. The file is a password vault: treat it like one.
 - **Safe** — secrets omitted (destinations arrive without URLs,
   disabled). For sharing a setup. The user re-enters credentials.
-- **Local** — stored secret values copied as-is (keyring
-  references or machine blobs). Only restorable on the same
-  machine. Used for the automatic backup taken before an import.
+- **Local** — every secret is resolved and stored as a
+  machine-encrypted blob, never a bare keyring reference, so
+  restoring the backup brings back the secrets as they were when
+  backed up even after an import overwrote the keyring entries.
+  Only restorable on the same machine. Used for the automatic
+  backup taken before an import.
 
 Explicitly NOT exported (and why):
 
