@@ -592,11 +592,19 @@ impl NicordApp {
         config.autostart = crate::autostart::is_enabled();
         // One-time migration: legacy single webhook -> destinations
         // table. Idempotent; the config is saved below when it changed.
+        // B3-D01: a failed migration save is recorded for the health
+        // report instead of swallowed — the migration is retried next
+        // launch, but the user should see that it did not stick.
+        let mut migration_warnings: Vec<String> = Vec::new();
         let migrated = store
             .ensure_destinations_migrated(&mut config)
             .unwrap_or(false);
         if migrated && !config_unreadable {
-            let _ = save_config(&config);
+            if let Err(e) = save_config(&config) {
+                migration_warnings.push(format!(
+                    "Không lưu được cấu hình sau khi di chuyển webhook cũ sang đích đến: {e}"
+                ));
+            }
         }
         // One-time secret migration: move machine-encrypted blobs
         // into the OS keyring when it is available. Best-effort and
@@ -612,14 +620,23 @@ impl NicordApp {
             secrets_migrated = true;
         }
         if secrets_migrated && !config_unreadable {
-            let _ = save_config(&config);
+            if let Err(e) = save_config(&config) {
+                migration_warnings.push(format!(
+                    "Không lưu được cấu hình sau khi di chuyển secret vào keyring: {e}"
+                ));
+            }
         }
         if let Ok(dests) = store.load_destinations() {
             for mut d in dests {
                 let entry = destination_entry(&d.id);
                 if let Some(m) = migrate_secret(&d.encrypted_url, &entry) {
                     d.encrypted_url = m;
-                    let _ = store.save_destination(&d);
+                    if let Err(e) = store.save_destination(&d) {
+                        migration_warnings.push(format!(
+                            "Không lưu được đích đến '{}' sau khi di chuyển secret vào keyring: {e}",
+                            d.name
+                        ));
+                    }
                 }
             }
         }
@@ -628,6 +645,7 @@ impl NicordApp {
         let tray_enabled = config.tray_enabled;
         let (scenarios, mut load_warnings) =
             store.load_scenarios_with_warnings().unwrap_or_default();
+        load_warnings.extend(migration_warnings);
         let (_, dest_warnings) = store.load_destinations_with_warnings().unwrap_or_default();
         load_warnings.extend(dest_warnings);
         if config_unreadable {
@@ -873,10 +891,66 @@ impl NicordApp {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
-    fn save_scenarios(&self) {
-        if let Ok(list) = self.scenarios.lock() {
-            for s in list.iter() {
-                let _ = self.store.save_scenario(s);
+    /// Save every scenario, returning the first failure instead
+    /// of swallowing it (B3-D01, B2-D07): a partial save must not
+    /// look like a success. Saves continue past a failure so one
+    /// bad row does not block the rest; the first error is what
+    /// the UI reports. A poisoned scenarios lock is an error too.
+    fn save_scenarios(&self) -> Result<(), String> {
+        let list = self
+            .scenarios
+            .lock()
+            .map_err(|e| format!("không khóa được danh sách kịch bản: {e}"))?;
+        let mut first_err: Option<String> = None;
+        for s in list.iter() {
+            if let Err(e) = self.store.save_scenario(s) {
+                if first_err.is_none() {
+                    first_err = Some(format!("kịch bản '{}': {e}", s.name));
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Save all scenarios, reporting the first failure in the
+    /// status bar instead of swallowing it (B3-D01). Returns true
+    /// on success; callers that show a success message must only
+    /// show it when this returns true.
+    fn save_scenarios_or_report(&self) -> bool {
+        match self.save_scenarios() {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_status(&format!("Không lưu được {e}"));
+                false
+            }
+        }
+    }
+
+    /// Save the config, reporting a failure in the status bar
+    /// (B3-D01). Returns true on success.
+    fn save_config_or_report(&self) -> bool {
+        match save_config(&self.config) {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_status(&format!("Không lưu được cấu hình: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Run one persist operation, reporting a failure in the
+    /// status bar instead of swallowing it (B3-D01). `action`
+    /// reads like "lưu được kịch bản" / "xóa được mẫu".
+    /// Returns true on success.
+    fn persist_or_report(&self, action: &str, result: Result<(), String>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_status(&format!("Không {action}: {e}"));
+                false
             }
         }
     }
@@ -907,8 +981,12 @@ impl NicordApp {
         if let Ok(mut list) = self.scenarios.lock() {
             list.push(s);
         }
-        self.save_scenarios();
-        self.new_scenario_name.clear();
+        // B3-D01: keep the typed name when the save fails — the
+        // scenario only exists in memory then, and clearing the
+        // field would hide that it never reached the disk.
+        if self.save_scenarios_or_report() {
+            self.new_scenario_name.clear();
+        }
     }
 
     /// The scenario a Dashboard "Test send" would send: the
@@ -1062,12 +1140,12 @@ impl NicordApp {
                     .rev()
                     .collect();
                 self.config.encrypted_token = enc;
-                if save_config(&self.config).is_ok() {
+                if let Err(e) = save_config(&self.config) {
+                    self.set_status(&format!("Không lưu được cấu hình: {e}"));
+                } else {
                     self.token_input.clear();
                     self.refresh_health();
                     self.set_status("Đã lưu token (mã hóa, chỉ trên máy này).");
-                } else {
-                    self.set_status("Không lưu được cấu hình.");
                 }
             }
             Err(e) => self.set_status(&format!("Không mã hóa được token: {e}")),
@@ -1184,11 +1262,13 @@ impl NicordApp {
                         *c = now;
                     }
                     // A good check clears the pause of any destination
-                    // backed by this webhook.
+                    // backed by this webhook (B1-D11: through the
+                    // engine helper, so a failed clear is recorded
+                    // instead of swallowed).
                     if let Ok(dests) = engine.store.load_destinations() {
                         for d in dests {
                             if d.webhook_id == checked_id {
-                                let _ = engine.store.set_destination_failure(
+                                engine.persist_destination_failure(
                                     &d.id,
                                     crate::destination::FailureState::Ok,
                                     "",
@@ -1250,13 +1330,20 @@ impl NicordApp {
     /// or Settings), mirror it into the destinations table so the
     /// engine — which sends via destinations — can use it. Updates
     /// the destination with the same webhook id, or creates one.
-    /// Best-effort: a failure here never blocks the config save.
-    fn upsert_destination_from_legacy(&self) {
+    /// Returns false (with the status already set) when the mirror
+    /// save fails, so the caller does not claim the webhook is
+    /// saved while the engine cannot see it (B3-D01). The config
+    /// save itself already succeeded by then.
+    fn upsert_destination_from_legacy(&self) -> bool {
         if self.config.encrypted_webhook_url.trim().is_empty() {
-            return;
+            return true;
         }
-        let Ok(mut dests) = self.store.load_destinations() else {
-            return;
+        let mut dests = match self.store.load_destinations() {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(&format!("Không đọc được danh sách đích đến: {e}"));
+                return false;
+            }
         };
         let name = if !self.config.webhook_friendly_name.trim().is_empty() {
             self.config.webhook_friendly_name.trim().to_string()
@@ -1288,7 +1375,7 @@ impl NicordApp {
             }
             existing.webhook_name = self.config.webhook_name.clone();
             existing.username_override = self.config.webhook_username.clone();
-            let _ = self.store.save_destination(existing);
+            self.persist_or_report("lưu được đích đến", self.store.save_destination(existing))
         } else {
             let mut dest = Destination::new(&name);
             // Same resolve + re-store as above: the new destination
@@ -1311,7 +1398,7 @@ impl NicordApp {
                     }
                 }
             }
-            let _ = self.store.save_destination(&dest);
+            self.persist_or_report("lưu được đích đến", self.store.save_destination(&dest))
         }
     }
 
@@ -1827,9 +1914,14 @@ impl NicordApp {
             (save, new_scenario, screen, dismiss)
         });
         if save {
-            self.save_scenarios();
-            let _ = save_config(&self.config);
-            self.set_status("Đã lưu.");
+            // B3-D01: "Đã lưu." only when BOTH saves landed — a
+            // swallowed failure used to report success while the
+            // disk still held the old data.
+            if let Err(e) = self.save_scenarios() {
+                self.set_status(&format!("Không lưu được {e}"));
+            } else if self.save_config_or_report() {
+                self.set_status("Đã lưu.");
+            }
         }
         if new_scenario {
             self.screen = Screen::Builder;
@@ -1885,7 +1977,11 @@ impl NicordApp {
                 self.config.window_height = h;
                 self.config.window_x = x;
                 self.config.window_y = y;
-                let _ = save_config(&self.config);
+                // Exit/hide path: no status bar to show, but the
+                // failure must not vanish silently (B3-D01).
+                if let Err(e) = save_config(&self.config) {
+                    tracing::warn!("could not save window geometry: {e}");
+                }
             }
         }
     }
@@ -1937,7 +2033,12 @@ impl eframe::App for NicordApp {
             {
                 self.config.webhook_health = health;
                 self.config.webhook_last_checked_at = checked;
-                let _ = save_config(&self.config);
+                // Background sync: no user action to report to, but
+                // the failure must not vanish silently (B3-D01).
+                // The next health change retries the save.
+                if let Err(e) = save_config(&self.config) {
+                    tracing::warn!("could not save webhook health: {e}");
+                }
             }
         }
 
@@ -2468,7 +2569,7 @@ impl NicordApp {
                         ui.add_space(10.0);
                         if theme::ghost_button(ui, "Để sau -> Tổng quan").clicked() {
                             self.config.tos_accepted = self.tos_checked;
-                            let _ = save_config(&self.config);
+                            self.save_config_or_report();
                             // F-GUI-1: the health card was computed at startup
                             // (before this choice); refresh so Dashboard does
                             // not show stale issues for the other mode.
@@ -2606,15 +2707,15 @@ impl NicordApp {
                             self.config.encrypted_token = enc;
                             self.config.tos_accepted = self.tos_checked;
                             self.config.send_mode = SendMode::UserToken;
-                            if save_config(&self.config).is_ok() {
+                            if let Err(e) = save_config(&self.config) {
+                                self.set_status(&format!("Không lưu được cấu hình: {e}"));
+                            } else {
                                 self.token_input.clear();
                                 // F-GUI-1: same staleness as the webhook
                                 // path — refresh before showing Dashboard.
                                 self.refresh_health();
                                 self.screen = Screen::Dashboard;
                                 self.set_status("Đã lưu token (mã hóa, chỉ trên máy này).");
-                            } else {
-                                self.set_status("Không lưu được cấu hình.");
                             }
                         }
                         Err(e) => self.set_status(&format!("Không mã hóa được token: {e}")),
@@ -3478,7 +3579,7 @@ impl NicordApp {
                         }
                     }
                 }
-                self.save_scenarios();
+                self.save_scenarios_or_report();
                 if let Some(id) = reenabled_once {
                     if let Err(e) = self.store.delete_send_intents_for_scenario(&id) {
                         tracing::warn!(
@@ -3524,7 +3625,7 @@ impl NicordApp {
                         }
                     }
                 }
-                self.save_scenarios();
+                self.save_scenarios_or_report();
                 for id in reenabled_once {
                     if let Err(e) = self.store.delete_send_intents_for_scenario(&id) {
                         tracing::warn!(
@@ -3552,15 +3653,19 @@ impl NicordApp {
                         }
                     }
                 }
-                self.save_scenarios();
-                self.set_status(&format!("Đã tắt {disabled} kịch bản."));
+                if self.save_scenarios_or_report() {
+                    self.set_status(&format!("Đã tắt {disabled} kịch bản."));
+                }
             }
             if let Some(i) = to_delete {
                 if let Ok(mut list) = self.scenarios.lock() {
                     if i < list.len() {
                         let id = list[i].id.clone();
                         list.remove(i);
-                        let _ = self.store.delete_scenario(&id);
+                        self.persist_or_report(
+                            "xóa được kịch bản",
+                            self.store.delete_scenario(&id),
+                        );
                     }
                 }
                 self.selected = None;
@@ -3572,6 +3677,7 @@ impl NicordApp {
             if let Some(id) = to_arm_delete {
                 self.pending_delete_scenario = Some(id);
             }
+            let mut clone_saved = false;
             if let Some(i) = to_clone {
                 // Clone (QoL Q5): fresh id, disabled, no run history,
                 // name marked as a copy. The clone is selected so the
@@ -3586,12 +3692,17 @@ impl NicordApp {
                         copy.created_at = None;
                         list.push(copy.clone());
                         let idx = list.len() - 1;
-                        let _ = self.store.save_scenario(&copy);
+                        clone_saved = self.persist_or_report(
+                            "lưu được kịch bản",
+                            self.store.save_scenario(&copy),
+                        );
                         selected = Some(idx);
                     }
                 }
                 self.selected = selected;
-                self.set_status("Đã nhân bản kịch bản (đang tắt — kiểm tra rồi bật lại).");
+                if clone_saved {
+                    self.set_status("Đã nhân bản kịch bản (đang tắt — kiểm tra rồi bật lại).");
+                }
             }
         });
     }
@@ -3717,7 +3828,7 @@ impl NicordApp {
                 // Indices shift: any in-progress edit is stale.
                 self.pending_delete_message = None;
                 self.edit_message = None;
-                self.save_scenarios();
+                self.save_scenarios_or_report();
             }
             if let Some((idx, up)) = msg_move {
                 if let Ok(mut list) = self.scenarios.lock() {
@@ -3726,7 +3837,7 @@ impl NicordApp {
                     }
                 }
                 self.edit_message = None;
-                self.save_scenarios();
+                self.save_scenarios_or_report();
             }
             // Always stacked (field above, button(s) below): the
             // old one-row layout sized the field from a fixed
@@ -3777,7 +3888,7 @@ impl NicordApp {
                     }
                     self.new_message.clear();
                     self.edit_message = None;
-                    self.save_scenarios();
+                    self.save_scenarios_or_report();
                 }
                 if editing_idx.is_some() && ui.button("Hủy").clicked() {
                     self.new_message.clear();
@@ -3947,7 +4058,7 @@ impl NicordApp {
                         }
                     }
                 }
-                self.save_scenarios();
+                self.save_scenarios_or_report();
             }
             if let Some((id, up)) = node_move {
                 if let Ok(mut list) = self.scenarios.lock() {
@@ -3955,7 +4066,7 @@ impl NicordApp {
                         s.move_node(&id, up);
                     }
                 }
-                self.save_scenarios();
+                self.save_scenarios_or_report();
             }
             if let Some((id, enabled)) = node_toggle {
                 if let Ok(mut list) = self.scenarios.lock() {
@@ -3970,7 +4081,7 @@ impl NicordApp {
                         }
                     }
                 }
-                self.save_scenarios();
+                self.save_scenarios_or_report();
             }
         });
         ui.add_space(6.0);
@@ -4040,7 +4151,7 @@ impl NicordApp {
                         }
                     }
                 }
-                self.save_scenarios();
+                self.save_scenarios_or_report();
             }
         });
     }
@@ -4124,7 +4235,10 @@ impl NicordApp {
                             } else {
                                 s.destination_ids.retain(|x| x != &id);
                             }
-                            let _ = self.store.save_scenario(s);
+                            self.persist_or_report(
+                                "lưu được kịch bản",
+                                self.store.save_scenario(s),
+                            );
                         }
                     }
                 }
@@ -4333,7 +4447,7 @@ impl NicordApp {
                     self.set_status(&v);
                 } else if let Some(s) = list.get_mut(i) {
                     s.channel_id = channel_id;
-                    let _ = self.store.save_scenario(s);
+                    self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                 }
             }
         }
@@ -4371,7 +4485,10 @@ impl NicordApp {
                     if let Ok(mut list) = self.scenarios.lock() {
                         if let Some(s) = list.get_mut(i) {
                             s.use_destination_messages = use_dest;
-                            let _ = self.store.save_scenario(s);
+                            self.persist_or_report(
+                                "lưu được kịch bản",
+                                self.store.save_scenario(s),
+                            );
                         }
                     }
                 }
@@ -4392,7 +4509,7 @@ impl NicordApp {
             if let Ok(mut list) = self.scenarios.lock() {
                 if let Some(s) = list.get_mut(i) {
                     s.allow_mass_mentions = allow_mass;
-                    let _ = self.store.save_scenario(s);
+                    self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                 }
             }
         }
@@ -4431,7 +4548,7 @@ impl NicordApp {
                         self.store.get_counter(name)
                     ));
                     if theme::ghost_button(ui, "Đặt lại").clicked() {
-                        let _ = self.store.delete_counter(name);
+                        self.persist_or_report("xóa được bộ đếm", self.store.delete_counter(name));
                     }
                 });
             }
@@ -5089,7 +5206,7 @@ impl NicordApp {
                 if let Some(s) = list.get_mut(i) {
                     s.schedule = schedule;
                     s.timezone = timezone;
-                    let _ = self.store.save_scenario(s);
+                    self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                 }
             }
         }
@@ -5138,7 +5255,7 @@ impl NicordApp {
                     ui.label(format!("• {name}: {content}"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Xóa").clicked() {
-                            let _ = self.store.delete_template(id);
+                            self.persist_or_report("xóa được mẫu", self.store.delete_template(id));
                         }
                         if ui.button("Chèn vào kịch bản").clicked() {
                             if let Ok(mut list) = self.scenarios.lock() {
@@ -5146,8 +5263,9 @@ impl NicordApp {
                                     s.messages.push(content.clone());
                                 }
                             }
-                            self.save_scenarios();
-                            self.set_status("Đã chèn mẫu vào kịch bản này.");
+                            if self.save_scenarios_or_report() {
+                                self.set_status("Đã chèn mẫu vào kịch bản này.");
+                            }
                         }
                     });
                 });
@@ -5230,7 +5348,7 @@ impl NicordApp {
                 if let Ok(mut list) = self.scenarios.lock() {
                     if let Some(s) = list.get_mut(i) {
                         s.silent_send = silent;
-                        let _ = self.store.save_scenario(s);
+                        self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                     }
                 }
             }
@@ -5311,7 +5429,7 @@ impl NicordApp {
             if let Ok(mut list) = self.scenarios.lock() {
                 if let Some(s) = list.get_mut(i) {
                     s.embeds = embeds;
-                    let _ = self.store.save_scenario(s);
+                    self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                 }
             }
         }
@@ -5557,7 +5675,7 @@ impl NicordApp {
             if let Ok(mut list) = self.scenarios.lock() {
                 if let Some(s) = list.get_mut(i) {
                     s.poll = poll;
-                    let _ = self.store.save_scenario(s);
+                    self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                 }
             }
         }
@@ -5611,7 +5729,7 @@ impl NicordApp {
                     if forget {
                         s.last_message_ids.clear();
                     }
-                    let _ = self.store.save_scenario(s);
+                    self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                 }
             }
         }
@@ -5710,7 +5828,7 @@ impl NicordApp {
             if let Ok(mut list) = self.scenarios.lock() {
                 if let Some(s) = list.get_mut(i) {
                     s.attachments = paths;
-                    let _ = self.store.save_scenario(s);
+                    self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                 }
             }
         }
@@ -6020,7 +6138,7 @@ impl NicordApp {
                     let new_cfg = serde_json::to_value(&cfg).unwrap_or_default();
                     if n.config != new_cfg {
                         n.config = new_cfg;
-                        let _ = self.store.save_scenario(s);
+                        self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                     }
                 }
             }
@@ -6153,7 +6271,7 @@ impl NicordApp {
                     let new_cfg = serde_json::to_value(&cfg).unwrap_or_default();
                     if n.config != new_cfg {
                         n.config = new_cfg;
-                        let _ = self.store.save_scenario(s);
+                        self.persist_or_report("lưu được kịch bản", self.store.save_scenario(s));
                     }
                 }
             }
@@ -6204,7 +6322,7 @@ impl NicordApp {
                                 s.nodes.push(Node::new(kind));
                             }
                         }
-                        self.save_scenarios();
+                        self.save_scenarios_or_report();
                         ui.close_menu();
                     }
                 });
@@ -6277,14 +6395,15 @@ impl NicordApp {
                     if let Ok(mut list) = self.scenarios.lock() {
                         list.push(imported);
                     }
-                    self.save_scenarios();
-                    let n = self.import_warnings.len();
-                    if n == 0 {
-                        self.set_status("Đã nhập kịch bản (đang tắt — bật để chạy).");
-                    } else {
-                        self.set_status(&format!(
-                            "Đã nhập kịch bản với {n} cảnh báo — xem trong phần sửa (đang tắt — bật để chạy)."
-                        ));
+                    if self.save_scenarios_or_report() {
+                        let n = self.import_warnings.len();
+                        if n == 0 {
+                            self.set_status("Đã nhập kịch bản (đang tắt — bật để chạy).");
+                        } else {
+                            self.set_status(&format!(
+                                "Đã nhập kịch bản với {n} cảnh báo — xem trong phần sửa (đang tắt — bật để chạy)."
+                            ));
+                        }
                     }
                 }
             }
@@ -6570,8 +6689,15 @@ impl NicordApp {
                                     );
                                 } else if let Err(e) = updated.validate() {
                                     self.set_status(&format!("Không bật được: {e}"));
-                                } else {
-                                    let _ = self.store.save_destination(&updated);
+                                } else if self.persist_or_report(
+                                    "lưu được đích đến",
+                                    self.store.save_destination(&updated),
+                                ) {
+                                    // Only refresh the draft when the
+                                    // toggle actually reached the disk
+                                    // (B3-D01): otherwise the UI would
+                                    // show the new state while the DB
+                                    // still holds the old one.
                                     if self.dest_selected_id.as_deref() == Some(dest.id.as_str()) {
                                         self.dest_draft = Some(updated);
                                     }
@@ -6800,15 +6926,22 @@ impl NicordApp {
                     theme::muted(ui, &format!("Lỗi: {}", draft.last_error));
                 }
                 if ui.button("Tiếp tục (thử lại)").clicked() {
-                    let _ = self.store.set_destination_failure(
+                    // B1-D11: resume through the engine helper
+                    // (retry once on a DB lock, record the failure)
+                    // and only clear the in-memory pause when the DB
+                    // actually persisted it — otherwise the draft
+                    // would show "resumed" while the DB still has
+                    // it paused.
+                    if self.engine.persist_destination_failure(
                         &draft.id,
                         crate::destination::FailureState::Ok,
                         "",
-                    );
-                    draft.failure_state = crate::destination::FailureState::Ok;
-                    draft.last_error.clear();
-                    draft.paused_at = None;
-                    self.set_status("Đã tiếp tục đích đến.");
+                    ) {
+                        draft.failure_state = crate::destination::FailureState::Ok;
+                        draft.last_error.clear();
+                        draft.paused_at = None;
+                        self.set_status("Đã tiếp tục đích đến.");
+                    }
                 }
                 theme::muted(ui, "Nếu webhook đã bị xóa trong Discord, hãy dán URL mới và kiểm tra lại thay vì chỉ tiếp tục.");
             }
@@ -6936,18 +7069,23 @@ impl NicordApp {
                                     }
                                 }
                             }
-                            self.save_scenarios();
+                            let scenarios_saved = self.save_scenarios_or_report();
                             // Remove the destination's keyring entry
                             // too, so deleting a destination does not
                             // orphan a live credential.
                             if let Ok(Some(d)) = self.store.load_destination(&confirm_id) {
                                 delete_secret(&d.encrypted_url);
                             }
-                            let _ = self.store.delete_destination(&confirm_id);
+                            let dest_deleted = self.persist_or_report(
+                                "xóa được đích đến",
+                                self.store.delete_destination(&confirm_id),
+                            );
                             self.dest_delete_confirm = None;
                             self.dest_selected_id = None;
                             self.dest_draft = None;
-                            self.set_status("Đã xóa đích đến.");
+                            if scenarios_saved && dest_deleted {
+                                self.set_status("Đã xóa đích đến.");
+                            }
                         }
                         if ui.button("Hủy").clicked() {
                             self.dest_delete_confirm = None;
@@ -7350,7 +7488,7 @@ impl NicordApp {
             let message_id = row.message_id.clone();
             let result = rt.block_on(client.delete_message(&message_id));
             let audit = |detail: String| {
-                let _ = store.log_send(&crate::scheduler::SendLogEntry {
+                if let Err(e) = store.log_send(&crate::scheduler::SendLogEntry {
                     scenario_id: row.scenario_id.clone(),
                     scenario_name: row.scenario_name.clone(),
                     channel_id: row.channel_id.clone(),
@@ -7358,7 +7496,12 @@ impl NicordApp {
                     detail,
                     message_id: message_id.clone(),
                     destination_id: row.destination_id.clone(),
-                });
+                }) {
+                    // Same rule as the scheduler's write_log: a lost
+                    // audit row hides history, so it is logged loudly
+                    // instead of swallowed (B3-D01).
+                    tracing::error!("could not write delete audit log: {e}");
+                }
             };
             match result {
                 Ok(()) => {
@@ -7468,13 +7611,16 @@ impl NicordApp {
                                     // Record the export for the startup
                                     // health report's backup reminder.
                                     self.config.last_export_at = chrono::Utc::now().to_rfc3339();
-                                    let _ = save_config(&self.config);
-                                    if warnings.is_empty() {
+                                    // B3-D01: the export file is on disk either
+                                    // way; only claim success when the reminder
+                                    // timestamp landed too.
+                                    let stamped = self.save_config_or_report();
+                                    if stamped && warnings.is_empty() {
                                         self.set_status(&format!(
                                             "Đã xuất cấu hình ra {}",
                                             path.display()
                                         ));
-                                    } else {
+                                    } else if stamped {
                                         // The export is incomplete:
                                         // corrupt rows were left out.
                                         // Name the first one; the rest
@@ -7576,7 +7722,11 @@ impl NicordApp {
         ) {
             Ok(path) => {
                 self.config.last_auto_backup_at = now.to_rfc3339();
-                let _ = save_config(&self.config);
+                // Background backup: no user action to report to,
+                // but the failure must not vanish silently (B3-D01).
+                if let Err(e) = save_config(&self.config) {
+                    tracing::warn!("could not save last auto-backup time: {e}");
+                }
                 tracing::info!("automatic backup written to {}", path.display());
             }
             Err(e) => tracing::warn!("automatic backup failed: {e}"),
@@ -7636,8 +7786,9 @@ impl NicordApp {
                 ) {
                     Ok(path) => {
                         self.config.last_auto_backup_at = chrono::Utc::now().to_rfc3339();
-                        let _ = save_config(&self.config);
-                        self.set_status(&format!("Đã sao lưu: {}", path.display()));
+                        if self.save_config_or_report() {
+                            self.set_status(&format!("Đã sao lưu: {}", path.display()));
+                        }
                     }
                     Err(e) => self.set_status(&format!("Sao lưu thất bại: {e}")),
                 }
@@ -7734,7 +7885,10 @@ impl NicordApp {
         match crate::backup::apply_import(&self.store, &file, &passphrase) {
             Ok((new_config, report)) => {
                 self.config = new_config;
-                let _ = save_config(&self.config);
+                // B3-D01: the import is live in memory, but the
+                // success message must wait until the config
+                // actually reached the disk.
+                let config_saved = self.save_config_or_report();
                 // Reload scenarios + live-apply caps to the engine.
                 // Import replaced the whole database, so the startup
                 // load warnings are stale: refresh them (and the
@@ -7764,12 +7918,14 @@ impl NicordApp {
                 self.selected = None;
                 self.dest_selected_id = None;
                 self.dest_draft = None;
-                self.set_status(&format!(
-                    "Nhập xong: {} kịch bản, {} đích đến, {} mẫu. {backup_note}",
-                    report.scenarios_imported,
-                    report.destinations_imported,
-                    report.templates_imported
-                ));
+                if config_saved {
+                    self.set_status(&format!(
+                        "Nhập xong: {} kịch bản, {} đích đến, {} mẫu. {backup_note}",
+                        report.scenarios_imported,
+                        report.destinations_imported,
+                        report.templates_imported
+                    ));
+                }
             }
             Err(e) => {
                 self.set_status(&format!(
@@ -7806,14 +7962,24 @@ impl NicordApp {
                             }
                         }
                     }
-                    if save_config(&self.config).is_ok() {
-                        self.upsert_destination_from_legacy();
-                        self.webhook_url_input.clear();
-                        self.set_status("Đã lưu webhook (mã hóa, chỉ trên máy này).");
-                        true
-                    } else {
-                        self.set_status("Không lưu được cấu hình.");
-                        false
+                    match save_config(&self.config) {
+                        Ok(()) => {
+                            if self.upsert_destination_from_legacy() {
+                                self.webhook_url_input.clear();
+                                self.set_status("Đã lưu webhook (mã hóa, chỉ trên máy này).");
+                                true
+                            } else {
+                                // Status already names the destination
+                                // failure; do not claim the webhook
+                                // is saved while the engine cannot
+                                // see it.
+                                false
+                            }
+                        }
+                        Err(e) => {
+                            self.set_status(&format!("Không lưu được cấu hình: {e}"));
+                            false
+                        }
                     }
                 }
                 Err(e) => {
@@ -7841,7 +8007,7 @@ impl NicordApp {
             .max_destinations
             .clamp(1, crate::destination::MAX_DESTINATIONS_HARD as u32);
         self.config.consecutive_error_limit = self.config.consecutive_error_limit.clamp(3, 10);
-        let _ = save_config(&self.config);
+        let config_saved = self.save_config_or_report();
         // Live-apply the anti-ban settings to the running engine.
         self.engine.set_antiban(self.config.antiban.clone());
         // Live-apply the API host allowlist (no restart needed).
@@ -7853,6 +8019,12 @@ impl NicordApp {
         self.engine
             .set_dest_error_limit(self.config.consecutive_error_limit);
         // Apply the real OS autostart hook.
+        // B3-D01: never claim "Đã lưu cài đặt." when the config
+        // never reached the disk — and do not apply the OS hook
+        // either, or it would diverge from the un-saved config.
+        if !config_saved {
+            return;
+        }
         match crate::autostart::set_enabled(self.config.autostart) {
             Ok(()) => self.set_status("Đã lưu cài đặt."),
             Err(e) => self.set_status(&format!(
@@ -8274,7 +8446,7 @@ impl NicordApp {
                 .checkbox(&mut self.config.start_minimized, start_minimized_label)
                 .changed()
             {
-                let _ = save_config(&self.config);
+                self.save_config_or_report();
             }
             ui.label(
                 RichText::new("Khởi động cùng máy được ghi thật vào hệ thống.")
@@ -8300,7 +8472,7 @@ impl NicordApp {
                     });
                 if choice.code() != self.config.theme {
                     self.config.theme = choice.code().to_string();
-                    let _ = save_config(&self.config);
+                    self.save_config_or_report();
                     crate::theme::apply_theme(
                         ui.ctx(),
                         choice,
@@ -8338,7 +8510,7 @@ impl NicordApp {
                     });
                 if scale.code() != self.config.ui_scale {
                     self.config.ui_scale = scale.code().to_string();
-                    let _ = save_config(&self.config);
+                    self.save_config_or_report();
                     crate::theme::apply_theme(
                         ui.ctx(),
                         crate::theme::ThemeChoice::from_code(&self.config.theme),
@@ -8360,7 +8532,7 @@ impl NicordApp {
                 )
                 .changed();
             if sound_changed {
-                let _ = save_config(&self.config);
+                self.save_config_or_report();
             }
             ui.horizontal(|ui| {
                 if theme::ghost_button(ui, "Thử âm thanh").clicked() {
@@ -8376,7 +8548,7 @@ impl NicordApp {
                     self.config.window_height = 0.0;
                     self.config.window_x = 0.0;
                     self.config.window_y = 0.0;
-                    let _ = save_config(&self.config);
+                    self.save_config_or_report();
                     self.last_window_rect = None;
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
@@ -8452,9 +8624,14 @@ impl NicordApp {
                 // Actually delete the scenarios too: resetting the config
                 // alone left them in the DB (and in the UI), despite the
                 // button promising to delete them.
+                let mut delete_err: Option<String> = None;
                 if let Ok(list) = self.scenarios.lock() {
                     for s in list.iter() {
-                        let _ = self.store.delete_scenario(&s.id);
+                        if let Err(e) = self.store.delete_scenario(&s.id) {
+                            if delete_err.is_none() {
+                                delete_err = Some(format!("kịch bản '{}': {e}", s.name));
+                            }
+                        }
                     }
                 }
                 if let Ok(mut list) = self.scenarios.lock() {
@@ -8462,9 +8639,22 @@ impl NicordApp {
                 }
                 self.selected = None;
                 self.config = AppConfig::default();
-                let _ = save_config(&self.config);
+                let config_saved = self.save_config_or_report();
+                // Apply the reset theme at once (A28-PR13-06): the
+                // default config is Light now, but without this the
+                // palette/style stay Dark until restart, so the
+                // Onboarding screen after reset would still be dark.
+                crate::theme::apply_theme(
+                    ui.ctx(),
+                    crate::theme::ThemeChoice::from_code(&self.config.theme),
+                    crate::theme::UiScale::from_code(&self.config.ui_scale),
+                );
                 self.screen = Screen::Onboarding;
-                self.set_status("Đã xóa dữ liệu cục bộ.");
+                if let Some(e) = delete_err {
+                    self.set_status(&format!("Không xóa được {e}"));
+                } else if config_saved {
+                    self.set_status("Đã xóa dữ liệu cục bộ.");
+                }
             }
         });
     }
@@ -8744,5 +8934,139 @@ mod tests {
         }
         let shared_avg_us = start.elapsed().as_micros() as f64 / n as f64;
         eprintln!("Runtime::new: {new_avg_us:.1} µs/call; shared_runtime: {shared_avg_us:.1} µs/call ({n} calls each)");
+    }
+
+    /// Tests that build a full `NicordApp` must never touch the
+    /// user's real config: `NicordApp::new` may save the migrated
+    /// config, and `save_config` writes to `config_dir()`. Point
+    /// the test-only `NICORD_TEST_CONFIG_DIR` override (see
+    /// `store::config_dir`) at a throwaway dir first — `dirs`
+    /// only honours `XDG_CONFIG_HOME` on Linux, so XDG alone
+    /// would write to the real OS config dir on macOS/Windows.
+    /// Process-global — serialized by `CONFIG_TEST_LOCK` with
+    /// the other config tests.
+    static CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Take the config-test lock, recovering from a poisoned lock:
+    /// a failing test must not cascade into the others.
+    fn config_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        CONFIG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn test_config_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nicord-test-config-{}", std::process::id()));
+        // Create it up front: the blocker test writes a file into
+        // it, and on macOS/Windows nothing else creates it first
+        // (on Linux `save_config` used to create it implicitly).
+        std::fs::create_dir_all(&dir).expect("create test config dir");
+        std::env::set_var("NICORD_TEST_CONFIG_DIR", &dir);
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        dir
+    }
+
+    /// Poison the scenarios mutex of a test app, so the next
+    /// `save_scenarios` hits the lock-error path.
+    fn poison_scenarios(app: &NicordApp) {
+        let scenarios = app.scenarios.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = scenarios.lock().unwrap();
+            panic!("poison the scenarios mutex for this test");
+        }));
+    }
+
+    #[test]
+    fn save_scenarios_persists_every_scenario() {
+        let _guard = config_test_lock();
+        test_config_dir();
+        let store = Arc::new(Store::open_memory().unwrap());
+        let app = NicordApp::new(store.clone());
+        {
+            let mut list = app.scenarios.lock().unwrap();
+            list.push(Scenario::new("Buổi sáng"));
+        }
+        assert!(app.save_scenarios().is_ok());
+        assert!(app.save_scenarios_or_report());
+        let loaded = store.load_scenarios().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Buổi sáng");
+    }
+
+    #[test]
+    fn save_scenarios_reports_lock_failure_instead_of_swallowing_it() {
+        let _guard = config_test_lock();
+        test_config_dir();
+        let app = NicordApp::new(Arc::new(Store::open_memory().unwrap()));
+        poison_scenarios(&app);
+        let err = app.save_scenarios().unwrap_err();
+        assert!(err.contains("không khóa được"), "{err}");
+        assert!(!app.save_scenarios_or_report());
+        assert!(
+            app.status_text().contains("Không lưu được"),
+            "{}",
+            app.status_text()
+        );
+    }
+
+    #[test]
+    fn create_scenario_keeps_the_name_when_the_save_fails() {
+        let _guard = config_test_lock();
+        test_config_dir();
+        let mut app = NicordApp::new(Arc::new(Store::open_memory().unwrap()));
+        poison_scenarios(&app);
+        app.new_scenario_name = "Tên test".to_string();
+        app.create_scenario();
+        assert_eq!(app.new_scenario_name, "Tên test");
+        assert!(
+            app.status_text().contains("Không lưu được"),
+            "{}",
+            app.status_text()
+        );
+    }
+
+    #[test]
+    fn create_scenario_clears_the_name_when_the_save_succeeds() {
+        let _guard = config_test_lock();
+        test_config_dir();
+        let mut app = NicordApp::new(Arc::new(Store::open_memory().unwrap()));
+        app.new_scenario_name = "Tên test".to_string();
+        app.create_scenario();
+        assert!(app.new_scenario_name.is_empty());
+        assert_eq!(app.scenarios.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn save_config_or_report_persists_the_config() {
+        let _guard = config_test_lock();
+        let dir = test_config_dir();
+        let app = NicordApp::new(Arc::new(Store::open_memory().unwrap()));
+        assert!(app.save_config_or_report());
+        let text = std::fs::read_to_string(dir.join("nicord").join("config.json")).unwrap();
+        assert!(serde_json::from_str::<AppConfig>(&text).is_ok(), "{text}");
+    }
+
+    #[test]
+    fn save_config_or_report_reports_a_failed_save() {
+        let _guard = config_test_lock();
+        let dir = test_config_dir();
+        // Point the config dir at a regular file: create_dir_all
+        // fails, so save_config fails without touching the real
+        // config — or the writable test dir.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        std::env::set_var("NICORD_TEST_CONFIG_DIR", &blocker);
+        std::env::set_var("XDG_CONFIG_HOME", &blocker);
+        let app = NicordApp::new(Arc::new(Store::open_memory().unwrap()));
+        // Assert while the override still points at the blocker —
+        // restoring it first would make the save succeed against
+        // the writable test dir.
+        assert!(!app.save_config_or_report());
+        assert!(
+            app.status_text().contains("Không lưu được cấu hình"),
+            "{}",
+            app.status_text()
+        );
+        // Restore the writable dir for the rest of the process.
+        std::env::set_var("NICORD_TEST_CONFIG_DIR", &dir);
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
     }
 }

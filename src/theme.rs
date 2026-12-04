@@ -42,8 +42,9 @@ use std::sync::Arc;
 
 /// One full set of theme colors. The dark palette is the original
 /// Discord-like look; the light palette is its counterpart. The
-/// accent colors (blurple, white) are identical in both and stay
-/// plain constants below.
+/// accent is per-theme (A28-PR13-03): Dark keeps the original blurple
+/// #5865F2, Light uses the Figma #5B5BD6 — a shared accent const
+/// changed Dark too, contradicting "Dark unchanged".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     /// Window / central-panel background.
@@ -80,6 +81,8 @@ pub struct Palette {
     pub info: Color32,
     /// Primary accent on hover (darker blurple).
     pub accent_hover: Color32,
+    /// Primary accent (buttons, selection, nav bar) — per theme.
+    pub accent: Color32,
 }
 
 /// Discord-like dark palette (the original look).
@@ -101,14 +104,20 @@ pub const DARK_PALETTE: Palette = Palette {
     warning: Color32::from_rgb(0xFA, 0xA8, 0x1A),
     info: Color32::from_rgb(0x7B, 0x61, 0xFF),
     accent_hover: Color32::from_rgb(0x47, 0x52, 0xC4),
+    accent: Color32::from_rgb(0x58, 0x65, 0xF2),
 };
 
 /// Light palette — the Figma design system ("Nicord — UI Redesign"):
 /// bg #F7F8FA, white cards, sunken #F3F4F6, accent #5B5BD6. Text and
 /// status colors are the Figma tokens, whose WCAG ratios were measured
 /// in FIGMA-UI-REVIEW.md (all pairs in `figma_light_pairs_meet_wcag_aa`
-/// meet AA 4.5:1). Fields with no Figma value yet keep the old
-/// Discord-light value; see the token PR body for the gap list.
+/// meet AA 4.5:1). Two text tokens deviate from Figma on purpose
+/// (A28-PR13-01/04): the Figma values fail AA on the real surfaces —
+/// `text_secondary` #6B7280 is only 3.83:1 on sidebar/button #E3E5E8,
+/// `text_muted` #9CA3AF only 2.39:1 on bg — so secondary darkened to
+/// #4B5563 and muted reuses the old secondary #6B7280. Fields with no
+/// Figma value yet keep the old Discord-light value; see the token PR
+/// body for the gap list.
 pub const LIGHT_PALETTE: Palette = Palette {
     bg: Color32::from_rgb(0xF7, 0xF8, 0xFA),
     sidebar_bg: Color32::from_rgb(0xE3, 0xE5, 0xE8),
@@ -120,17 +129,16 @@ pub const LIGHT_PALETTE: Palette = Palette {
     btn_hover: Color32::from_rgb(0xD4, 0xD7, 0xDC),
     input_bg: Color32::from_rgb(0xE3, 0xE5, 0xE8),
     text: Color32::from_rgb(0x11, 0x18, 0x27),
-    text_secondary: Color32::from_rgb(0x6B, 0x72, 0x80),
-    text_muted: Color32::from_rgb(0x9C, 0xA3, 0xAF),
+    text_secondary: Color32::from_rgb(0x4B, 0x55, 0x63),
+    text_muted: Color32::from_rgb(0x6B, 0x72, 0x80),
     danger: Color32::from_rgb(0xD9, 0x2D, 0x20),
     success: Color32::from_rgb(0x24, 0x80, 0x46),
     warning: Color32::from_rgb(0x9A, 0x6A, 0x00),
     info: Color32::from_rgb(0x5B, 0x5B, 0xD6),
     accent_hover: Color32::from_rgb(0x4A, 0x4A, 0xCB),
+    accent: Color32::from_rgb(0x5B, 0x5B, 0xD6),
 };
 
-/// Figma accent — primary accent (white on it is 5.37:1, AA).
-pub const ACCENT: Color32 = Color32::from_rgb(0x5B, 0x5B, 0xD6);
 /// Blurple gradient end (matches the app icon). Kept for the dark
 /// theme's hyperlink color, where the Figma accent would be too dim.
 pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x7B, 0x61, 0xFF);
@@ -382,7 +390,9 @@ fn apply_visuals(style: &mut Style, semibold_ok: bool, choice: ThemeChoice, scal
         FontId::new(28.0 * scale, heading_family),
     );
     // Micro (Figma type scale, P3-03): 11px, only for ALL-CAPS labels
-    // with letter-spacing — never for readable body text.
+    // — never for readable body text. Letter-spacing (tracking) from
+    // Figma is deferred: egui has no letter-spacing API for RichText
+    // (A28-PR13-07), so Micro uses plain 11px until then.
     style.text_styles.insert(
         TextStyle::Name("Micro".into()),
         FontId::new(11.0 * scale, FontFamily::Proportional),
@@ -417,10 +427,10 @@ fn apply_visuals(style: &mut Style, semibold_ok: bool, choice: ThemeChoice, scal
     v.hyperlink_color = if choice == ThemeChoice::Dark {
         ACCENT_LIGHT
     } else {
-        ACCENT
+        p.accent
     };
     v.selection = Selection {
-        bg_fill: ACCENT,
+        bg_fill: p.accent,
         stroke: Stroke::new(1.0_f32, WHITE),
     };
     v.widgets.noninteractive = widget_visuals(
@@ -441,7 +451,7 @@ fn apply_visuals(style: &mut Style, semibold_ok: bool, choice: ThemeChoice, scal
         Stroke::new(1.0_f32, hover_stroke),
         p.text,
     );
-    v.widgets.active = widget_visuals(ACCENT, ACCENT, Stroke::new(1.0_f32, ACCENT), WHITE);
+    v.widgets.active = widget_visuals(p.accent, p.accent, Stroke::new(1.0_f32, p.accent), WHITE);
     v.widgets.open = widget_visuals(
         p.btn_hover,
         p.btn_hover,
@@ -466,7 +476,10 @@ fn card_shadow() -> egui::Shadow {
         offset: [0, 2],
         blur: 8,
         spread: 0,
-        color: Color32::from_rgba_premultiplied(18, 23, 41, 13),
+        // CSS rgba values are NOT premultiplied: `from_rgba_premultiplied`
+        // requires every RGB channel <= alpha (13), but 18/23/41 are all
+        // larger, so it rendered ~13x darker than intended (A28-PR13-02).
+        color: Color32::from_rgba_unmultiplied(18, 23, 41, 13),
     }
 }
 
@@ -533,9 +546,9 @@ pub fn semibold(text: &str, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, FontFamily::Name(FONT_SEMIBOLD.into())))
 }
 
-/// Primary action button (blurple fill, white text).
+/// Primary action button (accent fill, white text).
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(WHITE)).fill(ACCENT))
+    ui.add(egui::Button::new(RichText::new(text).color(WHITE)).fill(palette().accent))
 }
 
 /// Danger button (red fill, white text) — Emergency Stop, delete.
@@ -572,18 +585,22 @@ pub fn nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respons
             egui::pos2(resp.rect.left() + 2.0, resp.rect.top() + 8.0),
             egui::vec2(3.0, resp.rect.height() - 16.0),
         );
-        ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT);
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), p.accent);
     }
     resp
 }
 
 /// Small muted group label above a block of related content
 /// ("KHÔNG GIAN LÀM VIỆC", "LỊCH & MẪU", "NÂNG CAO").
+/// Uses `text_secondary`, not `text_muted`: group labels sit on the
+/// sidebar (#E3E5E8), where `text_muted` #6B7280 is only 3.83:1 —
+/// below AA — while `text_secondary` reaches 5.99:1 there (A28-PR13-04).
 pub fn group_label(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
             .text_style(TextStyle::Name("Micro".into()))
-            .color(palette().text_muted)
+            .color(palette().text_secondary)
             .strong(),
     );
 }
@@ -749,7 +766,7 @@ mod tests {
             assert_ne!(p.surface_2, p.bg);
             assert_ne!(p.divider, p.card);
             assert_ne!(p.info, p.text_muted);
-            assert_ne!(p.accent_hover, ACCENT);
+            assert_ne!(p.accent_hover, p.accent);
         }
         // Badge kinds must map to distinct colors in both themes.
         for p in [DARK_PALETTE, LIGHT_PALETTE] {
@@ -934,19 +951,23 @@ mod tests {
     fn light_palette_matches_figma_tokens() {
         // FIGMA-UI-REVIEW.md §1–§2: Light bg #F7F8FA, card trắng,
         // ô chìm #F3F4F6, accent #5B5BD6, accent/hover #4A4ACB,
-        // text #111827, secondary #6B7280, muted #9CA3AF (chỉ dùng
-        // cho trang trí/chữ lớn), danger #D92D20, info #5B5BD6.
+        // text #111827, danger #D92D20, info #5B5BD6.
+        // Hai token chữ lệch khỏi Figma vì giá trị Figma không đạt AA
+        // trên nền thật (A28-PR13-01/04): secondary #6B7280 chỉ 3,83:1
+        // trên sidebar/nút #E3E5E8 nên tối xuống #4B5563 (5,99:1);
+        // muted #9CA3AF chỉ 2,39:1 nên lấy lại #6B7280 cũ (4,83:1
+        // trên trắng, 4,55:1 trên bg) cho mọi chữ đọc được.
         assert_eq!(LIGHT_PALETTE.bg, Color32::from_rgb(0xF7, 0xF8, 0xFA));
         assert_eq!(LIGHT_PALETTE.card, Color32::WHITE);
         assert_eq!(LIGHT_PALETTE.surface_2, Color32::from_rgb(0xF3, 0xF4, 0xF6));
         assert_eq!(LIGHT_PALETTE.text, Color32::from_rgb(0x11, 0x18, 0x27));
         assert_eq!(
             LIGHT_PALETTE.text_secondary,
-            Color32::from_rgb(0x6B, 0x72, 0x80)
+            Color32::from_rgb(0x4B, 0x55, 0x63)
         );
         assert_eq!(
             LIGHT_PALETTE.text_muted,
-            Color32::from_rgb(0x9C, 0xA3, 0xAF)
+            Color32::from_rgb(0x6B, 0x72, 0x80)
         );
         assert_eq!(LIGHT_PALETTE.danger, Color32::from_rgb(0xD9, 0x2D, 0x20));
         assert_eq!(LIGHT_PALETTE.info, Color32::from_rgb(0x5B, 0x5B, 0xD6));
@@ -954,7 +975,7 @@ mod tests {
             LIGHT_PALETTE.accent_hover,
             Color32::from_rgb(0x4A, 0x4A, 0xCB)
         );
-        assert_eq!(ACCENT, Color32::from_rgb(0x5B, 0x5B, 0xD6));
+        assert_eq!(LIGHT_PALETTE.accent, Color32::from_rgb(0x5B, 0x5B, 0xD6));
         assert_eq!(ACCENT_LIGHT, Color32::from_rgb(0x7B, 0x61, 0xFF)); // giữ nguyên
                                                                        // Const token mới (P3-05 + §1): accent/soft, danger/soft,
                                                                        // info/soft, info/text-strong.
@@ -966,13 +987,21 @@ mod tests {
 
     #[test]
     fn figma_light_pairs_meet_wcag_aa() {
-        // 4 cặp đã đo trong FIGMA-UI-REVIEW.md, đều phải đạt AA 4.5:1:
-        // text #111827 trên bg #F7F8FA; #6B7280 trên trắng 4.83:1;
-        // trắng trên danger #D92D20 4.83:1; trắng trên accent #5B5BD6 5.37:1.
+        // Các cặp đã đo trong FIGMA-UI-REVIEW.md + các cặp review A28
+        // bắt thêm, đều phải đạt AA 4.5:1:
+        // text #111827 trên bg #F7F8FA; #4B5563 trên trắng 7,56:1,
+        // trên sidebar/nút #E3E5E8 5,99:1 (A28-PR13-01 — giá trị cũ
+        // #6B7280 chỉ 3,83:1 trên #E3E5E8); #6B7280 trên trắng 4,83:1
+        // và trên bg 4,55:1 (A28-PR13-04); trắng trên danger #D92D20
+        // 4.83:1; trắng trên accent #5B5BD6 5.37:1.
         assert!(contrast_ratio(LIGHT_PALETTE.text, LIGHT_PALETTE.bg) >= 4.5);
         assert!(contrast_ratio(LIGHT_PALETTE.text_secondary, Color32::WHITE) >= 4.5);
+        assert!(contrast_ratio(LIGHT_PALETTE.text_secondary, LIGHT_PALETTE.sidebar_bg) >= 4.5);
+        assert!(contrast_ratio(LIGHT_PALETTE.text_secondary, LIGHT_PALETTE.btn_bg) >= 4.5);
+        assert!(contrast_ratio(LIGHT_PALETTE.text_muted, Color32::WHITE) >= 4.5);
+        assert!(contrast_ratio(LIGHT_PALETTE.text_muted, LIGHT_PALETTE.bg) >= 4.5);
         assert!(contrast_ratio(Color32::WHITE, LIGHT_PALETTE.danger) >= 4.5);
-        assert!(contrast_ratio(Color32::WHITE, ACCENT) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, LIGHT_PALETTE.accent) >= 4.5);
     }
 
     #[test]
@@ -984,7 +1013,7 @@ mod tests {
             apply_theme(ctx, ThemeChoice::Light, UiScale::Medium);
         });
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            assert_eq!(ctx.style().visuals.hyperlink_color, ACCENT);
+            assert_eq!(ctx.style().visuals.hyperlink_color, LIGHT_PALETTE.accent);
         });
         // Dark: giữ #7B61FF cũ cho dễ đọc trên nền tối.
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -992,6 +1021,48 @@ mod tests {
         });
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             assert_eq!(ctx.style().visuals.hyperlink_color, ACCENT_LIGHT);
+        });
+        assert_eq!(palette(), DARK_PALETTE);
+    }
+
+    #[test]
+    fn dark_palette_keeps_original_accent() {
+        // A28-PR13-03: accent riêng theo theme — Dark giữ blurple cũ
+        // #5865F2, Light dùng Figma #5B5BD6. Const `ACCENT` dùng chung
+        // trước đây làm Dark cũng đổi màu, trái khẳng định "Dark giữ
+        // nguyên" trong PR body.
+        assert_eq!(DARK_PALETTE.accent, Color32::from_rgb(0x58, 0x65, 0xF2));
+        assert_eq!(LIGHT_PALETTE.accent, Color32::from_rgb(0x5B, 0x5B, 0xD6));
+        let _guard = lock_palette_for_test();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert_eq!(
+                ctx.style().visuals.selection.bg_fill,
+                Color32::from_rgb(0x58, 0x65, 0xF2)
+            );
+            assert_eq!(
+                ctx.style().visuals.widgets.active.bg_fill,
+                Color32::from_rgb(0x58, 0x65, 0xF2)
+            );
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Light, UiScale::Medium);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert_eq!(
+                ctx.style().visuals.selection.bg_fill,
+                Color32::from_rgb(0x5B, 0x5B, 0xD6)
+            );
+            assert_eq!(
+                ctx.style().visuals.widgets.active.bg_fill,
+                Color32::from_rgb(0x5B, 0x5B, 0xD6)
+            );
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
         });
         assert_eq!(palette(), DARK_PALETTE);
     }
@@ -1029,7 +1100,19 @@ mod tests {
         let frame = card_frame();
         assert_eq!(frame.corner_radius, CornerRadius::same(CARD_CORNER_RADIUS));
         assert_eq!(CARD_CORNER_RADIUS, 12);
-        assert_eq!(frame.shadow, card_shadow());
+        // Assert the literal Figma shadow value, NOT `card_shadow()`:
+        // comparing against the helper itself can never catch a wrong
+        // helper (A28-PR13-08 — the old assert passed while the shadow
+        // color was premultiplied wrong, A28-PR13-02).
+        assert_eq!(
+            frame.shadow,
+            egui::Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(18, 23, 41, 13),
+            }
+        );
         assert_eq!(frame.fill, LIGHT_PALETTE.card);
         let _ = egui::Context::default().run(egui::RawInput::default(), |ctx| {
             apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
