@@ -1517,6 +1517,13 @@ impl Engine {
         // test sends. Kept identical across every attempt, so
         // Discord can dedupe a retry whose first attempt was
         // already accepted but whose response was lost.
+        // A52-PR14-01: whether the previous attempt was ambiguous
+        // (`DiscordError::Other` — the request may already have
+        // been accepted). A pause recheck after such an attempt
+        // must return `uncertain:`, not `defer:`, or the run loop
+        // releases the intent and the next tick re-sends with a
+        // fresh nonce — a possible duplicate.
+        let mut prev_attempt_ambiguous = false;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1524,6 +1531,9 @@ impl Engine {
             // dispatch — a send already in flight when a 429 lands
             // must defer instead of firing into the pause.
             if self.is_globally_paused() {
+                if prev_attempt_ambiguous {
+                    return Err("uncertain: Discord đang tạm dừng toàn cục do giới hạn (429) nhưng lần thử trước đã mơ hồ, không rõ tin đã nhận hay chưa nên không thử lại".into());
+                }
                 return Err("defer: Discord đang tạm dừng toàn cục do giới hạn (429)".into());
             }
             let attempt_result = if files.is_empty() {
@@ -1614,6 +1624,10 @@ impl Engine {
                     retry_after_secs,
                     global,
                 }) => {
+                    // A52-PR14-01: a 429 is a definite rejection —
+                    // nothing was accepted — so a later pause
+                    // recheck may defer again.
+                    prev_attempt_ambiguous = false;
                     tracing::warn!("Discord 429, waiting {retry_after_secs}s (global={global})");
                     // Webhook mode: record the cooldown and defer —
                     // other destinations keep running, and this run
@@ -1678,6 +1692,9 @@ impl Engine {
                     return Err(format!("dừng ngay: {m}"));
                 }
                 Err(DiscordError::Other(m)) => {
+                    // A52-PR14-01: ambiguous — the request may
+                    // already have been accepted.
+                    prev_attempt_ambiguous = true;
                     // Follow-up/pr02-review, T-PR2-03: webhook
                     // execute has no nonce field, so an ambiguous
                     // webhook failure can never be deduped — a
@@ -2276,6 +2293,11 @@ impl Engine {
         )
         .map_err(|e| format!("lệnh slash không hợp lệ: {e}"))?;
         // Retry like a message send: 429 toàn cục defer ngay, 429 thường chờ retry_after; 401/403 stop at once.
+        // A52-PR14-01: same ambiguity tracking as
+        // `send_message_with_retry` — slash invokes are not
+        // idempotent either, so a pause recheck after an
+        // ambiguous invoke must return `uncertain:`, not `defer:`.
+        let mut prev_attempt_ambiguous = false;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -2283,6 +2305,9 @@ impl Engine {
             // dispatch — an invoke already in flight when a 429
             // lands must defer instead of firing into the pause.
             if self.is_globally_paused() {
+                if prev_attempt_ambiguous {
+                    return Err("uncertain: Discord đang tạm dừng toàn cục do giới hạn (429) nhưng lần gọi trước đã mơ hồ, không rõ lệnh đã nhận hay chưa nên không thử lại".into());
+                }
                 return Err("defer: Discord đang tạm dừng toàn cục do giới hạn (429)".into());
             }
             match client.invoke_interaction(payload.clone()).await {
@@ -2311,6 +2336,10 @@ impl Engine {
                     retry_after_secs,
                     global,
                 }) => {
+                    // A52-PR14-01: a 429 is a definite rejection —
+                    // nothing was accepted — so a later pause
+                    // recheck may defer again.
+                    prev_attempt_ambiguous = false;
                     tracing::warn!(
                         "Discord trả 429 cho lệnh slash, chờ {retry_after_secs}s (toàn cục={global})"
                     );
@@ -2341,6 +2370,9 @@ impl Engine {
                     return Err(format!("dừng ngay: {m}"));
                 }
                 Err(DiscordError::Other(m)) => {
+                    // A52-PR14-01: ambiguous — the invoke may
+                    // already have been accepted.
+                    prev_attempt_ambiguous = true;
                     if attempt >= 3 {
                         return Err(format!("thất bại sau 3 lần thử: {m}"));
                     }
@@ -4082,6 +4114,211 @@ mod tests {
             .send_slash(&scenario, &cfg, &sender, &fast_antiban())
             .await;
         assert_global_429_deferred(result, &engine, &mock, start.elapsed(), 2);
+    }
+
+    // --- A52-PR14-01: a global-pause recheck after an ambiguous
+    // attempt must return `uncertain:`, not `defer:` — the first
+    // attempt may already have been accepted, so releasing the
+    // intent for a retry would send the message (or slash command)
+    // twice. A non-global 429 after an ambiguous attempt is still
+    // a definite rejection, so the old wait-and-retry behaviour
+    // stays. ---
+
+    #[tokio::test]
+    async fn send_message_pause_after_ambiguous_attempt_returns_uncertain() {
+        let mock = MockHttpServer::new(vec![
+            // Attempt 1: 500 — ambiguous (DiscordError::Other).
+            MockResponse::json(500, r#"{"message":"Internal Server Error"}"#),
+            // Attempt 2 must never dispatch (the recheck returns
+            // before it); this only guards the script order.
+            MockResponse::json(200, r#"{"id":"123456789012345678"}"#),
+        ]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let mut rng = StdRng::from_os_rng();
+        // A parallel send records a global 429 while attempt 1
+        // backs off (4s): as soon as the first request lands.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 1 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_message_with_retry(
+                &scenario,
+                &sender,
+                None,
+                "hello",
+                &[],
+                &antiban,
+                &mut rng,
+                "nonce-1",
+            ),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("uncertain: "),
+            "ambiguous attempt + pause must be uncertain, not defer: {err}"
+        );
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "no second dispatch after an ambiguous attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_slash_pause_after_ambiguous_attempt_returns_uncertain() {
+        let gateway = MockGateway::start().await;
+        let mock = MockHttpServer::new(vec![
+            // get_channel (guild lookup) succeeds …
+            MockResponse::json(
+                200,
+                r#"{"id":"123456789012345678","name":"general","type":0,"guild_id":null}"#,
+            ),
+            // … then the invoke itself hits a 500 — ambiguous.
+            MockResponse::json(500, r#"{"message":"Internal Server Error"}"#),
+            // Attempt 2 must never invoke; this only guards the
+            // script order.
+            MockResponse::json(200, r#"{}"#),
+        ]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let mut engine = Engine::new(store, fast_antiban(), 300, 5);
+        engine.gateway = Arc::new(Gateway::new_with_url(&gateway.ws_url()));
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let cfg = CommandConfig {
+            kind: "slash".to_string(),
+            name: "daily".to_string(),
+            application_id: "111111111111111111".to_string(),
+            command_id: "222222222222222222".to_string(),
+            ..CommandConfig::default()
+        };
+        // A parallel send records a global 429 while the invoke
+        // backs off (4s): as soon as the invoke request lands.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 2 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_slash(&scenario, &cfg, &sender, &antiban),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("uncertain: "),
+            "ambiguous invoke + pause must be uncertain, not defer: {err}"
+        );
+        assert_eq!(
+            mock.request_count(),
+            2,
+            "lookup runs, invoke runs once, no second invoke"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_nonglobal_429_after_ambiguous_attempt_still_retries() {
+        let mock = MockHttpServer::new(vec![
+            // Attempt 1: 500 — ambiguous.
+            MockResponse::json(500, r#"{"message":"Internal Server Error"}"#),
+            // Attempt 2: non-global 429 — a definite rejection, so
+            // the retry waits retry_after and tries again …
+            MockResponse::json(429, r#"{"retry_after":1,"global":false}"#),
+            // … and attempt 3 succeeds.
+            MockResponse::json(200, r#"{"id":"123456789012345678"}"#),
+        ]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let mut rng = StdRng::from_os_rng();
+        let result = engine
+            .send_message_with_retry(
+                &scenario,
+                &sender,
+                None,
+                "hello",
+                &[],
+                &fast_antiban(),
+                &mut rng,
+                "nonce-1",
+            )
+            .await;
+        let (id, _) = result.expect("non-global 429 after Other must still retry to success");
+        assert_eq!(id, "123456789012345678");
+        assert_eq!(mock.request_count(), 3, "all three attempts must run");
+    }
+
+    #[tokio::test]
+    async fn send_message_pause_after_nonglobal_429_still_defers() {
+        // A52-PR14-01: a non-global 429 is a definite rejection,
+        // so it clears the ambiguity of an earlier `Other` — a
+        // pause recorded while waiting out the 429 must defer at
+        // the next recheck, not turn uncertain.
+        let mock = MockHttpServer::new(vec![
+            // Attempt 1: 500 — ambiguous.
+            MockResponse::json(500, r#"{"message":"Internal Server Error"}"#),
+            // Attempt 2: non-global 429 — definite rejection.
+            MockResponse::json(429, r#"{"retry_after":1,"global":false}"#),
+            // Attempt 3 must never dispatch; this only guards the
+            // script order.
+            MockResponse::json(200, r#"{"id":"123456789012345678"}"#),
+        ]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let mut rng = StdRng::from_os_rng();
+        // A parallel send records a global 429 while attempt 2
+        // waits out its retry_after (1s): as soon as the second
+        // request lands.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 2 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_message_with_retry(
+                &scenario,
+                &sender,
+                None,
+                "hello",
+                &[],
+                &antiban,
+                &mut rng,
+                "nonce-1",
+            ),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("defer: "),
+            "pause after a definite 429 must still defer: {err}"
+        );
+        assert_eq!(
+            mock.request_count(),
+            2,
+            "no third dispatch once the pause is in effect"
+        );
     }
 
     // --- PR-08 (B1-D04): the 3-error pause is state, not a 600s
