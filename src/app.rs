@@ -832,6 +832,35 @@ impl NicordApp {
             .map(|d| format!("{}:{:02}", d.as_secs() / 60, d.as_secs() % 60))
     }
 
+    /// "m:ss" left in the global 429 pause, if the pause is in
+    /// effect (A56-PR14-05). Same countdown format as
+    /// `error_pause_label`.
+    fn global_pause_label(&self) -> Option<String> {
+        self.engine
+            .global_pause_remaining()
+            .map(|d| format!("{}:{:02}", d.as_secs() / 60, d.as_secs() % 60))
+    }
+
+    /// "m:ss" left in whichever engine pause has longer remaining
+    /// (3-error pause, F-GUI-4; global 429 pause, A56-PR14-05),
+    /// if either is in effect. The Dashboard engine card reads
+    /// this fresh every frame, so a global pause no longer looks
+    /// like the engine is still running.
+    fn engine_pause_label(&self) -> Option<String> {
+        // Pick the longer pause by remaining duration, then format
+        // it with the matching label fn (both count down "m:ss").
+        match (
+            self.engine.error_pause_remaining(),
+            self.engine.global_pause_remaining(),
+        ) {
+            (Some(e), Some(g)) if g > e => self.global_pause_label(),
+            (Some(_), Some(_)) => self.error_pause_label(),
+            (Some(_), None) => self.error_pause_label(),
+            (None, Some(_)) => self.global_pause_label(),
+            (None, None) => None,
+        }
+    }
+
     fn refresh_health(&mut self) {
         // Token validity for the Settings account card (see the
         // `token_valid` field docs). Runs here on demand, never
@@ -1040,6 +1069,12 @@ impl NicordApp {
                 // (stored name, no network), account identity in user mode.
                 let (username, server_name) = if let Some(dest) = destination {
                     (dest.effective_username(), String::new())
+                } else if engine.global_pause_remaining().is_some() {
+                    // A56-PR14-03: no identity lookup while a
+                    // global 429 pause is in effect — the template
+                    // vars simply fall back to "you"/"server";
+                    // `send_once` below defers.
+                    ("you".to_string(), "server".to_string())
                 } else {
                     rt.block_on(async {
                         match sender {
@@ -1462,20 +1497,27 @@ impl NicordApp {
             let Some(client) = DiscordClient::new(&token) else {
                 return;
             };
-            let (username, server_name) = rt.block_on(async {
-                let u = client
-                    .get_me_typed()
-                    .await
-                    .map(|m| m.display_name())
-                    .unwrap_or_else(|_| "you".to_string());
-                let s = client
-                    .list_guilds()
-                    .await
-                    .ok()
-                    .and_then(|g| g.first().map(|x| x.name.clone()))
-                    .unwrap_or_else(|| "server".to_string());
-                (u, s)
-            });
+            // A56-PR14-03: no identity lookup while a global 429
+            // pause is in effect — the template vars simply fall
+            // back to "you"/"server"; `send_once` below defers.
+            let (username, server_name) = if engine.global_pause_remaining().is_some() {
+                ("you".to_string(), "server".to_string())
+            } else {
+                rt.block_on(async {
+                    let u = client
+                        .get_me_typed()
+                        .await
+                        .map(|m| m.display_name())
+                        .unwrap_or_else(|_| "you".to_string());
+                    let s = client
+                        .list_guilds()
+                        .await
+                        .ok()
+                        .and_then(|g| g.first().map(|x| x.name.clone()))
+                        .unwrap_or_else(|| "server".to_string());
+                    (u, s)
+                })
+            };
             let sender = MessageSender::User(client);
             let result = rt.block_on(engine.send_once(
                 &scenario,
@@ -2869,9 +2911,10 @@ impl NicordApp {
         } else {
             0.0
         };
-        // F-GUI-4: show the 3-error engine pause (with countdown)
+        // F-GUI-4 + A56-PR14-05: show whichever engine pause
+        // (3-error or global 429) has longer left, with countdown,
         // instead of a misleading "Running".
-        let engine_status = if let Some(left) = self.error_pause_label() {
+        let engine_status = if let Some(left) = self.engine_pause_label() {
             format!("Tạm dừng ({left})")
         } else if running {
             "Đang chạy".to_string()
@@ -2902,7 +2945,7 @@ impl NicordApp {
                 "Trạng thái hệ thống gửi tin và cách tin nhắn được gửi đi.",
             );
             ui.horizontal(|ui| {
-                let kind = if self.error_pause_label().is_some() {
+                let kind = if self.engine_pause_label().is_some() {
                     theme::BadgeKind::Warning
                 } else if running {
                     theme::BadgeKind::Success
