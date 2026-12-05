@@ -742,6 +742,18 @@ impl Engine {
         }
     }
 
+    /// Seconds of global pause left, rounded up, for `defer:`
+    /// errors (A56-PR14-06): the number must match the pause
+    /// Discord will actually wait out — `set_global_pause`
+    /// clamps to 1–3600s and keeps a later deadline already in
+    /// effect, so the raw `retry_after` can under- or overstate
+    /// it. Rounded up so a pause of 4.99s still reports 5s.
+    fn global_pause_remaining_ceil_secs(&self) -> u64 {
+        self.global_pause_remaining()
+            .map(|d| d.as_millis().div_ceil(1000) as u64)
+            .unwrap_or(0)
+    }
+
     fn set_cooldown(&self, dest_id: &str, secs: u64) {
         if let Ok(mut map) = self.cooldowns.lock() {
             map.insert(
@@ -897,19 +909,47 @@ impl Engine {
         match client.get_me_typed().await {
             Ok(me) => {
                 let username = me.display_name();
-                let server = match client.list_guilds().await {
-                    Ok(gs) => gs
-                        .first()
-                        .map(|g| g.name.clone())
-                        .unwrap_or_else(|| "server".to_string()),
-                    Err(e) => {
-                        tracing::warn!("cannot list guilds for server name: {e}");
-                        "server".to_string()
+                // A56-PR14-03: no second lookup while a global 429
+                // pause is in effect — the pause may have started
+                // during get_me, after the top-of-function check.
+                // The server name simply falls back to "server".
+                let server = if self.is_globally_paused() {
+                    "server".to_string()
+                } else {
+                    match client.list_guilds().await {
+                        Ok(gs) => gs
+                            .first()
+                            .map(|g| g.name.clone())
+                            .unwrap_or_else(|| "server".to_string()),
+                        Err(e) => {
+                            // A56-PR14-04: a global 429 from this
+                            // lookup opens the pause, like the slash
+                            // lookups do — other requests must stop
+                            // while Discord is globally limiting.
+                            if let DiscordError::RateLimited {
+                                retry_after_secs,
+                                global: true,
+                            } = &e
+                            {
+                                self.set_global_pause(*retry_after_secs);
+                            }
+                            tracing::warn!("cannot list guilds for server name: {e}");
+                            "server".to_string()
+                        }
                     }
                 };
                 *self.identity.lock().await = (username, server);
             }
             Err(e) => {
+                // A56-PR14-04: same as above — a global 429 from
+                // the identity lookup itself opens the pause.
+                if let DiscordError::RateLimited {
+                    retry_after_secs,
+                    global: true,
+                } = &e
+                {
+                    self.set_global_pause(*retry_after_secs);
+                }
                 tracing::warn!(
                     "cannot fetch account identity ({e}); template vars fall back to you/server"
                 );
@@ -1347,8 +1387,11 @@ impl Engine {
         // Auto Typing: show "typing..." for a random
         // 2–5s before sending. A typing failure never blocks the send.
         // Webhooks have no typing endpoint, so this is skipped entirely
-        // in webhook mode.
-        if antiban.auto_typing && !sender.is_webhook() {
+        // in webhook mode. A56-PR14-03: no typing request while a
+        // global 429 pause is in effect — the pause may have started
+        // during the slot wait, after the top-of-function gate.
+        // The retry loop's recheck defers right after this.
+        if antiban.auto_typing && !sender.is_webhook() && !self.is_globally_paused() {
             if let MessageSender::User(client) = sender {
                 let _ = client.send_typing(&scenario.channel_id).await;
             }
@@ -1624,23 +1667,35 @@ impl Engine {
                     retry_after_secs,
                     global,
                 }) => {
-                    // A52-PR14-01: a 429 is a definite rejection —
-                    // nothing was accepted — so a later pause
-                    // recheck may defer again.
-                    prev_attempt_ambiguous = false;
+                    // A56-PR14-01: a 429 only rejects the CURRENT
+                    // attempt — it cannot erase the ambiguity of
+                    // an earlier `Other` attempt, which may already
+                    // have been accepted. Keep `prev_attempt_ambiguous`
+                    // as it is, so a later pause recheck still
+                    // returns `uncertain:` when any attempt was
+                    // ambiguous.
                     tracing::warn!("Discord 429, waiting {retry_after_secs}s (global={global})");
                     // Webhook mode: record the cooldown and defer —
                     // other destinations keep running, and this run
                     // retries after `retry_after` without consuming.
                     // Never shorten `retry_after`.
                     if let Some(dest) = destination {
-                        if global {
+                        // A56-PR14-06: report the pause actually
+                        // in effect — a global pause is clamped to
+                        // 1–3600s and keeps a later deadline, so the
+                        // raw retry_after can misstate it. A
+                        // non-global 429 is a per-destination
+                        // cooldown of exactly retry_after, so that
+                        // number stays.
+                        let reported = if global {
                             self.set_global_pause(retry_after_secs);
+                            self.global_pause_remaining_ceil_secs()
                         } else {
                             self.set_cooldown(&dest.id, retry_after_secs);
-                        }
+                            retry_after_secs
+                        };
                         return Err(format!(
-                            "defer: Discord giới hạn, thử lại sau {retry_after_secs}s (toàn cục={global})"
+                            "defer: Discord giới hạn, thử lại sau {reported}s (toàn cục={global})"
                         ));
                     }
                     // User mode: a global 429 pauses everything and
@@ -1650,8 +1705,9 @@ impl Engine {
                     // `retry_after`, aborting early on Emergency Stop.
                     if global {
                         self.set_global_pause(retry_after_secs);
+                        let reported = self.global_pause_remaining_ceil_secs();
                         return Err(format!(
-                            "defer: Discord giới hạn, thử lại sau {retry_after_secs}s (toàn cục={global})"
+                            "defer: Discord giới hạn, thử lại sau {reported}s (toàn cục={global})"
                         ));
                     }
                     let paused = self
@@ -1813,13 +1869,22 @@ impl Engine {
                 }) => {
                     tracing::warn!("Discord 429, waiting {retry_after_secs}s (global={global})");
                     if let Some(dest) = destination {
-                        if global {
+                        // A56-PR14-06: report the pause actually
+                        // in effect — a global pause is clamped to
+                        // 1–3600s and keeps a later deadline, so the
+                        // raw retry_after can misstate it. A
+                        // non-global 429 is a per-destination
+                        // cooldown of exactly retry_after, so that
+                        // number stays.
+                        let reported = if global {
                             self.set_global_pause(retry_after_secs);
+                            self.global_pause_remaining_ceil_secs()
                         } else {
                             self.set_cooldown(&dest.id, retry_after_secs);
-                        }
+                            retry_after_secs
+                        };
                         return Err(format!(
-                            "defer: Discord giới hạn, thử lại sau {retry_after_secs}s (toàn cục={global})"
+                            "defer: Discord giới hạn, thử lại sau {reported}s (toàn cục={global})"
                         ));
                     }
                     // User mode: a global 429 pauses everything and
@@ -1829,8 +1894,9 @@ impl Engine {
                     // `retry_after`, aborting early on Emergency Stop.
                     if global {
                         self.set_global_pause(retry_after_secs);
+                        let reported = self.global_pause_remaining_ceil_secs();
                         return Err(format!(
-                            "defer: Discord giới hạn, thử lại sau {retry_after_secs}s (toàn cục={global})"
+                            "defer: Discord giới hạn, thử lại sau {reported}s (toàn cục={global})"
                         ));
                     }
                     let paused = self
@@ -1901,6 +1967,14 @@ impl Engine {
             .await
         {
             return Err("đã bấm dừng khẩn cấp trong lúc chờ xóa".into());
+        }
+        // A56-PR14-03: no DELETE while a global 429 pause is in
+        // effect — the pause may have started while this send was
+        // in flight, or during the delay above. Checked here, after
+        // the wait, so a pause recorded mid-wait is seen. The
+        // message simply stays up.
+        if self.is_globally_paused() {
+            return Ok(());
         }
         match client
             .delete_message(&scenario.channel_id, message_id)
@@ -2124,7 +2198,11 @@ impl Engine {
         if self.emergency_stop.load(Ordering::SeqCst) {
             return Err("đã bấm dừng khẩn cấp trong lúc chờ".into());
         }
-        if antiban.auto_typing {
+        // A56-PR14-03: no typing request while a global 429 pause
+        // is in effect — the pause may have started during the
+        // slot wait, after the top-of-function gate. The retry
+        // loop's recheck defers right after this.
+        if antiban.auto_typing && !self.is_globally_paused() {
             let _ = client.send_typing(&scenario.channel_id).await;
             let typing = Duration::from_secs(antiban.typing_secs(&mut rng));
             if self.sleep_interruptible(typing).await {
@@ -2191,37 +2269,52 @@ impl Engine {
         // the whole send when a previous firing already resolved it.
         let guild_id = match self.cached_guild_id(&scenario.channel_id) {
             Some(g) => g,
-            None => match client.get_channel(&scenario.channel_id).await {
-                Ok(ch) => {
-                    let g = ch.guild_id.clone();
-                    self.cache_guild_id(&scenario.channel_id, g.clone());
-                    g
+            None => {
+                // A56-PR14-03: no lookup while a global 429 pause
+                // is in effect — the pause may have started during
+                // the wait/slot, after the top-of-function gate.
+                if self.is_globally_paused() {
+                    return Err("defer: Discord đang tạm dừng toàn cục do giới hạn (429)".into());
                 }
-                // A49-PR14-04: a global 429 from the lookup defers
-                // at once (and sets the pause) instead of falling
-                // back to a cached guild or failing with a plain
-                // error. A non-global 429 keeps the old path.
-                Err(DiscordError::RateLimited {
-                    retry_after_secs,
-                    global,
-                }) if global => {
-                    self.set_global_pause(retry_after_secs);
-                    return Err(format!(
-                        "defer: Discord giới hạn, thử lại sau {retry_after_secs}s (toàn cục={global})"
-                    ));
-                }
-                Err(e) => match self.cached_guild_id(&scenario.channel_id) {
-                    Some(g) => g,
-                    None => {
-                        return Err(format!("không đọc được kênh cho lệnh slash: {e}"));
+                match client.get_channel(&scenario.channel_id).await {
+                    Ok(ch) => {
+                        let g = ch.guild_id.clone();
+                        self.cache_guild_id(&scenario.channel_id, g.clone());
+                        g
                     }
-                },
-            },
+                    // A49-PR14-04: a global 429 from the lookup defers
+                    // at once (and sets the pause) instead of falling
+                    // back to a cached guild or failing with a plain
+                    // error. A non-global 429 keeps the old path.
+                    Err(DiscordError::RateLimited {
+                        retry_after_secs,
+                        global,
+                    }) if global => {
+                        self.set_global_pause(retry_after_secs);
+                        let reported = self.global_pause_remaining_ceil_secs();
+                        return Err(format!(
+                            "defer: Discord giới hạn, thử lại sau {reported}s (toàn cục={global})"
+                        ));
+                    }
+                    Err(e) => match self.cached_guild_id(&scenario.channel_id) {
+                        Some(g) => g,
+                        None => {
+                            return Err(format!("không đọc được kênh cho lệnh slash: {e}"));
+                        }
+                    },
+                }
+            }
         };
         // Command ID / version: config first, else auto-resolve by name.
         let (command_id, version) = if !cfg.command_id.trim().is_empty() {
             (cfg.command_id.trim().to_string(), cfg.version.clone())
         } else {
+            // A56-PR14-03: no lookup while a global 429 pause is
+            // in effect — the pause may have started during the
+            // channel lookup, after the top-of-function gate.
+            if self.is_globally_paused() {
+                return Err("defer: Discord đang tạm dừng toàn cục do giới hạn (429)".into());
+            }
             match client
                 .search_application_commands(&scenario.channel_id, cfg.name.trim())
                 .await
@@ -2250,8 +2343,9 @@ impl Engine {
                     // global 429 defers at once; a non-global 429
                     // keeps the old error string.
                     self.set_global_pause(retry_after_secs);
+                    let reported = self.global_pause_remaining_ceil_secs();
                     return Err(format!(
-                        "defer: Discord giới hạn, thử lại sau {retry_after_secs}s (toàn cục={global})"
+                        "defer: Discord giới hạn, thử lại sau {reported}s (toàn cục={global})"
                     ));
                 }
                 Err(e) => {
@@ -2336,10 +2430,13 @@ impl Engine {
                     retry_after_secs,
                     global,
                 }) => {
-                    // A52-PR14-01: a 429 is a definite rejection —
-                    // nothing was accepted — so a later pause
-                    // recheck may defer again.
-                    prev_attempt_ambiguous = false;
+                    // A56-PR14-01: a 429 only rejects the CURRENT
+                    // invoke — it cannot erase the ambiguity of
+                    // an earlier `Other` invoke, which may already
+                    // have been accepted. Keep `prev_attempt_ambiguous`
+                    // as it is, so a later pause recheck still
+                    // returns `uncertain:` when any invoke was
+                    // ambiguous.
                     tracing::warn!(
                         "Discord trả 429 cho lệnh slash, chờ {retry_after_secs}s (toàn cục={global})"
                     );
@@ -2348,8 +2445,9 @@ impl Engine {
                     // would wedge the run loop for an hour.
                     if global {
                         self.set_global_pause(retry_after_secs);
+                        let reported = self.global_pause_remaining_ceil_secs();
                         return Err(format!(
-                            "defer: Discord giới hạn, thử lại sau {retry_after_secs}s (toàn cục={global})"
+                            "defer: Discord giới hạn, thử lại sau {reported}s (toàn cục={global})"
                         ));
                     }
                     let paused = self
@@ -2374,7 +2472,14 @@ impl Engine {
                     // already have been accepted.
                     prev_attempt_ambiguous = true;
                     if attempt >= 3 {
-                        return Err(format!("thất bại sau 3 lần thử: {m}"));
+                        // A56-PR14-02: same as the message path —
+                        // after 3 attempts the invoke may already
+                        // have been accepted, so this is ambiguous,
+                        // not a proven failure: the run loop must
+                        // consume it as uncertain instead of
+                        // releasing the intent for a retry that
+                        // could run the command twice.
+                        return Err(format!("uncertain: thất bại sau 3 lần thử: {m}"));
                     }
                     let backoff = 2u64.pow(attempt) * 2;
                     if self.sleep_interruptible(Duration::from_secs(backoff)).await {
@@ -3426,7 +3531,12 @@ mod tests {
         engine.set_global_pause(5);
         let remaining = engine.global_pause_remaining().unwrap();
         assert!(remaining.as_secs() >= 290);
-        // Chiều ngược lại: 429 dài đến sau vẫn kéo dài pause.
+        // Chiều ngược lại, trên engine mới: 429 ngắn đến trước,
+        // 429 dài đến sau kéo dài pause. (A56-PR14-07: nửa sau cũ
+        // dùng lại deadline 300s từ nửa đầu nên luôn xanh dù
+        // setter có lỗi bỏ qua deadline muộn hơn.)
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, AntiBanConfig::default(), 300, 5);
         engine.set_global_pause(5);
         engine.set_global_pause(300);
         let remaining = engine.global_pause_remaining().unwrap();
@@ -3485,6 +3595,207 @@ mod tests {
             "without pause refresh_identity must call get_me"
         );
         assert_eq!(engine2.identity().await.0, "Mock User");
+    }
+
+    // --- A56-PR14-04: a global 429 from an identity lookup must
+    // open the global pause, like the slash lookups already do —
+    // otherwise later requests keep firing while Discord is
+    // globally rate-limiting. ---
+
+    #[tokio::test]
+    async fn refresh_identity_global_429_from_get_me_sets_pause() {
+        let mock = MockHttpServer::new(vec![MockResponse::json(429, GLOBAL_429)]);
+        let MessageSender::User(client) = user_sender(&mock) else {
+            panic!("user_sender must return a User client");
+        };
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, AntiBanConfig::default(), 300, 5);
+        engine.refresh_identity(&client).await;
+        assert_eq!(mock.request_count(), 1, "get_me runs once");
+        assert!(
+            engine.is_globally_paused(),
+            "a global 429 from get_me must open the global pause"
+        );
+        assert_eq!(
+            engine.identity().await,
+            ("you".to_string(), "server".to_string()),
+            "identity still falls back after the 429"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_identity_global_429_from_list_guilds_sets_pause() {
+        const ME: &str = r#"{"id":"1","username":"mockuser","global_name":"Mock User"}"#;
+        let mock = MockHttpServer::new(vec![
+            MockResponse::json(200, ME),
+            MockResponse::json(429, GLOBAL_429),
+        ]);
+        let MessageSender::User(client) = user_sender(&mock) else {
+            panic!("user_sender must return a User client");
+        };
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, AntiBanConfig::default(), 300, 5);
+        engine.refresh_identity(&client).await;
+        assert_eq!(mock.request_count(), 2, "get_me and list_guilds both run");
+        assert!(
+            engine.is_globally_paused(),
+            "a global 429 from list_guilds must open the global pause"
+        );
+        assert_eq!(engine.identity().await.0, "Mock User");
+        assert_eq!(
+            engine.identity().await.1,
+            "server",
+            "server name falls back after the 429"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_identity_nonglobal_429_sets_no_pause() {
+        let mock = MockHttpServer::new(vec![MockResponse::json(
+            429,
+            r#"{"retry_after":5,"global":false}"#,
+        )]);
+        let MessageSender::User(client) = user_sender(&mock) else {
+            panic!("user_sender must return a User client");
+        };
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, AntiBanConfig::default(), 300, 5);
+        engine.refresh_identity(&client).await;
+        assert!(
+            !engine.is_globally_paused(),
+            "a non-global 429 from identity must not pause everything"
+        );
+        assert_eq!(
+            engine.identity().await,
+            ("you".to_string(), "server".to_string())
+        );
+    }
+
+    // --- A56-PR14-06: a `defer:` error must report the pause
+    // that is actually in effect, not the raw `retry_after` —
+    // `set_global_pause` clamps to 1–3600s and keeps a later
+    // deadline already in effect. ---
+
+    #[tokio::test]
+    async fn defer_reports_one_second_for_subsecond_retry_after() {
+        // retry_after 0.5s and 0s both pause for 1s (the setter
+        // clamps to at least 1s), so the defer must say 1s.
+        for body in [
+            r#"{"retry_after":0.5,"global":true}"#,
+            r#"{"retry_after":0,"global":true}"#,
+        ] {
+            let mock = MockHttpServer::new(vec![MockResponse::json(429, body)]);
+            let store = Arc::new(Store::open_memory().unwrap());
+            let engine = Engine::new(store, fast_antiban(), 300, 5);
+            let sender = user_sender(&mock);
+            let scenario = user_scenario();
+            let mut rng = StdRng::from_os_rng();
+            let result = engine
+                .send_message_with_retry(
+                    &scenario,
+                    &sender,
+                    None,
+                    "hello",
+                    &[],
+                    &fast_antiban(),
+                    &mut rng,
+                    "nonce-1",
+                )
+                .await;
+            let err = result.unwrap_err();
+            assert!(
+                err.contains("thử lại sau 1s"),
+                "sub-second retry_after must defer for 1s, got: {err}"
+            );
+            assert!(
+                err.contains("toàn cục=true"),
+                "error must say global: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn defer_reports_clamped_pause_for_huge_retry_after() {
+        let mock = MockHttpServer::new(vec![MockResponse::json(
+            429,
+            r#"{"retry_after":7200,"global":true}"#,
+        )]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let mut rng = StdRng::from_os_rng();
+        let result = engine
+            .send_message_with_retry(
+                &scenario,
+                &sender,
+                None,
+                "hello",
+                &[],
+                &fast_antiban(),
+                &mut rng,
+                "nonce-1",
+            )
+            .await;
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("thử lại sau 3600s"),
+            "a 7200s retry_after pauses at most 3600s, got: {err}"
+        );
+        let remaining = engine.global_pause_remaining().unwrap();
+        assert!(remaining.as_secs() <= 3600);
+        assert!(remaining.as_secs() >= 3590);
+    }
+
+    #[tokio::test]
+    async fn defer_reports_longer_pause_already_in_effect() {
+        // The 100ms response delay gives the in-flight setter a
+        // wide window: it records the 300s pause as soon as this
+        // send's request lands, long before the 429 is processed.
+        let mock = MockHttpServer::new_with_delay(
+            vec![MockResponse::json(
+                429,
+                r#"{"retry_after":5,"global":true}"#,
+            )],
+            Duration::from_millis(100),
+        );
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let mut rng = StdRng::from_os_rng();
+        // A parallel send records a global 429 (300s pause) as
+        // soon as this send's request lands — before the 5s
+        // retry_after is processed, so the setter must keep the
+        // 300s deadline and the defer must say ~300s, not 5s.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 1 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_message_with_retry(
+                &scenario,
+                &sender,
+                None,
+                "hello",
+                &[],
+                &antiban,
+                &mut rng,
+                "nonce-1",
+            ),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("thử lại sau 300s"),
+            "a 5s retry_after during a 300s pause must defer for ~300s, got: {err}"
+        );
     }
 
     #[test]
@@ -3593,6 +3904,17 @@ mod tests {
 
     impl MockHttpServer {
         fn new(script: Vec<MockResponse>) -> Self {
+            Self::new_with_delay(script, Duration::ZERO)
+        }
+
+        /// Like `new`, but the server waits `delay` after reading
+        /// each request (and counting it) before writing the
+        /// response. Tests that set a global pause "in flight"
+        /// use this so the pause is always recorded before the
+        /// response is processed — without the delay the
+        /// in-flight setter races the sub-millisecond round trip
+        /// and flakes under parallel load (A56-PR14-06).
+        fn new_with_delay(script: Vec<MockResponse>, delay: Duration) -> Self {
             use std::io::{Read, Write};
             let listener = std::net::TcpListener::bind("127.0.0.1:0")
                 .expect("mock HTTP server must bind loopback");
@@ -3660,6 +3982,9 @@ mod tests {
                         }
                     };
                     next += 1;
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
                     let reason = match resp.status {
                         200 => "OK",
                         429 => "Too Many Requests",
@@ -4263,16 +4588,19 @@ mod tests {
         assert_eq!(mock.request_count(), 3, "all three attempts must run");
     }
 
+    // --- A56-PR14-01: a 429 must NOT clear the ambiguity of an
+    // earlier `Other` attempt — a 429 only rejects the current
+    // attempt, it cannot un-accept an earlier one. A pause
+    // recorded while waiting out the 429 must turn `uncertain:`
+    // at the next recheck, not `defer:`. ---
+
     #[tokio::test]
-    async fn send_message_pause_after_nonglobal_429_still_defers() {
-        // A52-PR14-01: a non-global 429 is a definite rejection,
-        // so it clears the ambiguity of an earlier `Other` — a
-        // pause recorded while waiting out the 429 must defer at
-        // the next recheck, not turn uncertain.
+    async fn send_message_pause_after_nonglobal_429_after_ambiguous_attempt_returns_uncertain() {
         let mock = MockHttpServer::new(vec![
             // Attempt 1: 500 — ambiguous.
             MockResponse::json(500, r#"{"message":"Internal Server Error"}"#),
-            // Attempt 2: non-global 429 — definite rejection.
+            // Attempt 2: non-global 429 — rejects only this
+            // attempt; the earlier ambiguity survives it.
             MockResponse::json(429, r#"{"retry_after":1,"global":false}"#),
             // Attempt 3 must never dispatch; this only guards the
             // script order.
@@ -4311,13 +4639,464 @@ mod tests {
         );
         let err = result.unwrap_err();
         assert!(
-            err.starts_with("defer: "),
-            "pause after a definite 429 must still defer: {err}"
+            err.starts_with("uncertain: "),
+            "pause after a 429 that follows an ambiguous attempt must be uncertain, not defer: {err}"
         );
         assert_eq!(
             mock.request_count(),
             2,
             "no third dispatch once the pause is in effect"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_slash_pause_after_nonglobal_429_after_ambiguous_attempt_returns_uncertain() {
+        let gateway = MockGateway::start().await;
+        let mock = MockHttpServer::new(vec![
+            // get_channel (guild lookup) succeeds …
+            MockResponse::json(
+                200,
+                r#"{"id":"123456789012345678","name":"general","type":0,"guild_id":null}"#,
+            ),
+            // … then the invoke itself hits a 500 — ambiguous.
+            MockResponse::json(500, r#"{"message":"Internal Server Error"}"#),
+            // Attempt 2: non-global 429 — rejects only this
+            // invoke; the earlier ambiguity survives it.
+            MockResponse::json(429, r#"{"retry_after":1,"global":false}"#),
+            // Attempt 3 must never invoke; this only guards the
+            // script order.
+            MockResponse::json(200, r#"{}"#),
+        ]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let mut engine = Engine::new(store, fast_antiban(), 300, 5);
+        engine.gateway = Arc::new(Gateway::new_with_url(&gateway.ws_url()));
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let cfg = CommandConfig {
+            kind: "slash".to_string(),
+            name: "daily".to_string(),
+            application_id: "111111111111111111".to_string(),
+            command_id: "222222222222222222".to_string(),
+            ..CommandConfig::default()
+        };
+        // A parallel send records a global 429 while the second
+        // invoke waits out its retry_after (1s): as soon as the
+        // second invoke request lands (request 3: lookup + 2
+        // invokes).
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 3 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_slash(&scenario, &cfg, &sender, &antiban),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("uncertain: "),
+            "pause after a 429 that follows an ambiguous invoke must be uncertain, not defer: {err}"
+        );
+        assert_eq!(
+            mock.request_count(),
+            3,
+            "lookup runs, invoke runs twice, no third invoke"
+        );
+    }
+
+    // --- A56-PR14-02: the final slash invoke is ambiguous too —
+    // like the message path, it must return `uncertain:`, not a
+    // plain "failed after 3 attempts" error that the run loop
+    // would retry with a fresh nonce. ---
+
+    #[tokio::test]
+    async fn send_slash_final_ambiguous_attempt_returns_uncertain() {
+        let gateway = MockGateway::start().await;
+        let mock = MockHttpServer::new(vec![
+            // get_channel (guild lookup) succeeds …
+            MockResponse::json(
+                200,
+                r#"{"id":"123456789012345678","name":"general","type":0,"guild_id":null}"#,
+            ),
+            // … then all three invokes hit a 500 — ambiguous.
+            MockResponse::json(500, r#"{"message":"Internal Server Error"}"#),
+        ]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let mut engine = Engine::new(store, fast_antiban(), 300, 5);
+        engine.gateway = Arc::new(Gateway::new_with_url(&gateway.ws_url()));
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let cfg = CommandConfig {
+            kind: "slash".to_string(),
+            name: "daily".to_string(),
+            application_id: "111111111111111111".to_string(),
+            command_id: "222222222222222222".to_string(),
+            ..CommandConfig::default()
+        };
+        // A global pause starts while the third invoke is in
+        // flight: as soon as the third invoke request lands
+        // (request 4: lookup + 3 invokes).
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 4 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_slash(&scenario, &cfg, &sender, &antiban),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("uncertain: "),
+            "final ambiguous slash invoke must be uncertain, not a plain failure: {err}"
+        );
+        assert_eq!(
+            mock.request_count(),
+            4,
+            "lookup runs, invoke runs three times, no fourth invoke"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_pause_after_nonglobal_429_still_defers() {
+        // A56-PR14-01 (replaces the A52 version of this test):
+        // the A52 version locked the old behaviour — a non-global
+        // 429 clearing the ambiguity of an earlier `Other`. That
+        // behaviour is reversed: a 429 only rejects the current
+        // attempt. This test now covers the behaviour that stays:
+        // a non-global 429 after an attempt that was NOT ambiguous
+        // still defers at the next recheck.
+        let mock = MockHttpServer::new(vec![
+            // Attempt 1: non-global 429 — a definite rejection,
+            // and no earlier attempt was ambiguous.
+            MockResponse::json(429, r#"{"retry_after":1,"global":false}"#),
+            // Attempt 2 must never dispatch; this only guards the
+            // script order.
+            MockResponse::json(200, r#"{"id":"123456789012345678"}"#),
+        ]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let mut rng = StdRng::from_os_rng();
+        // A parallel send records a global 429 while attempt 1
+        // waits out its retry_after (1s): as soon as the first
+        // request lands.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 1 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_message_with_retry(
+                &scenario,
+                &sender,
+                None,
+                "hello",
+                &[],
+                &antiban,
+                &mut rng,
+                "nonce-1",
+            ),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("defer: "),
+            "pause after a definite 429 with no earlier ambiguity must still defer: {err}"
+        );
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "no second dispatch once the pause is in effect"
+        );
+    }
+
+    // --- A56-PR14-03: no secondary request may go out while a
+    // global 429 pause is in effect — not typing, not the
+    // auto-delete, not the slash lookups, not the second identity
+    // lookup. Each test starts the pause mid-flight, after the
+    // top-of-function gate has already passed. ---
+
+    /// `fast_antiban` with Auto Typing on, so the typing request
+    /// is the first thing a send does after the slot wait.
+    fn typing_antiban() -> AntiBanConfig {
+        AntiBanConfig {
+            auto_typing: true,
+            ..fast_antiban()
+        }
+    }
+
+    #[tokio::test]
+    async fn send_once_skips_typing_when_pause_starts_during_wait() {
+        let mock = MockHttpServer::new(vec![MockResponse::json(
+            200,
+            r#"{"id":"123456789012345678"}"#,
+        )]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, typing_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let mut scenario = user_scenario();
+        scenario.messages = vec!["hello".to_string()];
+        let mut wait = Node::new(NodeKind::UtilityWait);
+        wait.config = serde_json::json!({ "seconds": 2 });
+        // send_once validates the scenario: exactly one trigger.
+        scenario.nodes = vec![Node::new(NodeKind::TriggerSchedule), wait];
+        // A parallel send records a global 429 during the
+        // UtilityWait delay: 100ms in, long before the typing.
+        let set_pause_in_flight = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            engine.set_global_pause(300);
+        };
+        let (result, _) = tokio::join!(
+            engine.send_once(&scenario, &sender, None, "you", "server", true, "nonce-1",),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(err.starts_with("defer: "), "error must defer: {err}");
+        assert_eq!(
+            mock.request_count(),
+            0,
+            "no typing request and no send while globally paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_command_skips_typing_when_pause_starts_during_wait() {
+        let mock = MockHttpServer::new(vec![MockResponse::json(
+            200,
+            r#"{"id":"123456789012345678"}"#,
+        )]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let mut scenario = user_scenario();
+        let mut wait = Node::new(NodeKind::UtilityWait);
+        wait.config = serde_json::json!({ "seconds": 2 });
+        scenario.nodes = vec![wait];
+        let cfg = CommandConfig {
+            kind: "prefix".to_string(),
+            name: "ping".to_string(),
+            ..CommandConfig::default()
+        };
+        // A parallel send records a global 429 during the
+        // UtilityWait delay: 100ms in, long before the typing.
+        let set_pause_in_flight = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            engine.set_global_pause(300);
+        };
+        let antiban = typing_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_command(&scenario, &cfg, &sender, "you", "server", &antiban, "nonce-1"),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(err.starts_with("defer: "), "error must defer: {err}");
+        assert_eq!(
+            mock.request_count(),
+            0,
+            "no typing request and no send while globally paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_delete_skipped_when_pause_starts_after_send() {
+        let mock = MockHttpServer::new(vec![MockResponse::json(
+            200,
+            r#"{"id":"123456789012345678"}"#,
+        )]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        let mut rng = StdRng::from_os_rng();
+        let antiban = AntiBanConfig {
+            auto_delete: true,
+            delete_delay_ms: 500,
+            ..fast_antiban()
+        };
+        // A parallel send records a global 429 as soon as the
+        // send lands — while the auto-delete is still waiting out
+        // its delay.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 1 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (result, _) = tokio::join!(
+            engine.send_message_with_retry(
+                &scenario,
+                &sender,
+                None,
+                "hello",
+                &[],
+                &antiban,
+                &mut rng,
+                "nonce-1",
+            ),
+            set_pause_in_flight
+        );
+        let (id, _) = result.expect("send itself must succeed");
+        assert_eq!(id, "123456789012345678");
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "the auto-delete DELETE must not go out during the pause"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_slash_skips_channel_lookup_when_pause_starts_during_wait() {
+        let mock = MockHttpServer::new(vec![MockResponse::json(
+            200,
+            r#"{"id":"123456789012345678","name":"general","type":0,"guild_id":null}"#,
+        )]);
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let mut scenario = user_scenario();
+        let mut wait = Node::new(NodeKind::UtilityWait);
+        wait.config = serde_json::json!({ "seconds": 2 });
+        scenario.nodes = vec![wait];
+        let cfg = CommandConfig {
+            kind: "slash".to_string(),
+            name: "daily".to_string(),
+            application_id: "111111111111111111".to_string(),
+            command_id: "222222222222222222".to_string(),
+            ..CommandConfig::default()
+        };
+        // A parallel send records a global 429 during the
+        // UtilityWait delay: 100ms in, long before the lookup.
+        let set_pause_in_flight = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            engine.set_global_pause(300);
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_slash(&scenario, &cfg, &sender, &antiban),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(err.starts_with("defer: "), "error must defer: {err}");
+        assert_eq!(
+            mock.request_count(),
+            0,
+            "no channel lookup while globally paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_slash_skips_command_search_when_pause_starts_after_channel_lookup() {
+        // The 100ms response delay gives the in-flight setter a
+        // wide window: it records the pause as soon as the lookup
+        // lands, long before the lookup's response is processed.
+        let mock = MockHttpServer::new_with_delay(
+            vec![
+                // get_channel (guild lookup) succeeds …
+                MockResponse::json(
+                    200,
+                    r#"{"id":"123456789012345678","name":"general","type":0,"guild_id":null}"#,
+                ),
+                // … the search must never run; this only guards the
+                // script order.
+                MockResponse::json(200, r#"[]"#),
+            ],
+            Duration::from_millis(100),
+        );
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, fast_antiban(), 300, 5);
+        let sender = user_sender(&mock);
+        let scenario = user_scenario();
+        // No command_id: forces the search_application_commands branch.
+        let cfg = CommandConfig {
+            kind: "slash".to_string(),
+            name: "daily".to_string(),
+            application_id: "111111111111111111".to_string(),
+            command_id: String::new(),
+            ..CommandConfig::default()
+        };
+        // A parallel send records a global 429 as soon as the
+        // channel lookup lands — the search must see the pause
+        // before it fires.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 1 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let antiban = fast_antiban();
+        let (result, _) = tokio::join!(
+            engine.send_slash(&scenario, &cfg, &sender, &antiban),
+            set_pause_in_flight
+        );
+        let err = result.unwrap_err();
+        assert!(err.starts_with("defer: "), "error must defer: {err}");
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "lookup runs, command search must not fire during the pause"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_identity_skips_second_lookup_when_pause_starts_after_get_me() {
+        const ME: &str = r#"{"id":"1","username":"mockuser","global_name":"Mock User"}"#;
+        // The 100ms response delay gives the in-flight setter a
+        // wide window: it records the pause as soon as get_me
+        // lands, long before get_me's response is processed.
+        let mock = MockHttpServer::new_with_delay(
+            vec![MockResponse::json(200, ME), MockResponse::json(200, "[]")],
+            Duration::from_millis(100),
+        );
+        let MessageSender::User(client) = user_sender(&mock) else {
+            panic!("user_sender must return a User client");
+        };
+        let store = Arc::new(Store::open_memory().unwrap());
+        let engine = Engine::new(store, AntiBanConfig::default(), 300, 5);
+        // A parallel send records a global 429 as soon as get_me
+        // lands — list_guilds must see the pause before it fires.
+        let set_pause_in_flight = async {
+            loop {
+                if mock.request_count() >= 1 {
+                    engine.set_global_pause(300);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let ((), _) = tokio::join!(engine.refresh_identity(&client), set_pause_in_flight);
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "get_me runs, list_guilds must not fire during the pause"
+        );
+        assert_eq!(engine.identity().await.0, "Mock User");
+        assert_eq!(
+            engine.identity().await.1,
+            "server",
+            "server name falls back when the second lookup is skipped"
         );
     }
 
