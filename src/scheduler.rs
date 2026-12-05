@@ -4087,6 +4087,14 @@ mod tests {
         }
 
         fn ws_url(&self) -> String {
+            // False positive của scanner bảo mật (Sourcery/OpenGrep
+            // `javascript.lang.security.detect-insecure-websocket`):
+            // mock gateway này chỉ bind 127.0.0.1 (loopback) trong
+            // test, không có kết nối mạng thật nào dùng scheme `ws` —
+            // gateway thật dùng wss://gateway.discord.gg (xem
+            // src/gateway.rs). Giữ nguyên URL vì client test phải
+            // nói đúng scheme mà mock gateway đang serve.
+            // nosemgrep: javascript.lang.security.detect-insecure-websocket
             format!("ws://{}/?v=10&encoding=json", self.addr)
         }
     }
