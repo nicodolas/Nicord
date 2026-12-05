@@ -721,6 +721,22 @@ pub fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, sub: &str) {
     });
 }
 
+/// Progress-bar colour strategy for `metric_card_with_progress`.
+/// Phase-3 review fix (cubic P3): mỗi metric có ngữ nghĩa riêng —
+/// "gần đầy quota" là xấu (warning), nhưng "success rate cao" là
+/// tốt (success) — nên màu do caller chọn, không dùng chung một
+/// ngưỡng 90%.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ProgressColor {
+    /// Accent: trung tính (vd tỉ lệ kịch bản đang bật).
+    Accent,
+    /// Success: cao là tốt (vd tỉ lệ thành công).
+    Success,
+    /// Warning khi >= 90%: quota đã gửi (gần giới hạn là cảnh báo).
+    Quota,
+}
+
 /// Metric card with an optional mini progress bar underneath the value.
 /// `fraction` in [0.0, 1.0] shows a progress bar; `None` omits it.
 #[allow(dead_code)]
@@ -730,6 +746,7 @@ pub fn metric_card_with_progress(
     value: &str,
     sub: &str,
     fraction: Option<f32>,
+    color: ProgressColor,
 ) {
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -748,7 +765,18 @@ pub fn metric_card_with_progress(
                 let fill_w = rect.width() * f;
                 let fill_rect =
                     egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
-                let fill_color = if f >= 0.9 { p.warning } else { p.accent };
+                let fill_color = match color {
+                    ProgressColor::Accent => p.accent,
+                    ProgressColor::Success => p.success,
+                    ProgressColor::Quota => {
+                        // Gần chạm giới hạn (>= 90%) thì chuyển warning
+                        if f >= 0.9 {
+                            p.warning
+                        } else {
+                            p.accent
+                        }
+                    }
+                };
                 ui.painter()
                     .rect_filled(fill_rect, CornerRadius::same(2), fill_color);
             }
@@ -1437,10 +1465,39 @@ mod tests {
         });
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                metric_card_with_progress(ui, "Đã gửi", "0/300", "", None);
-                metric_card_with_progress(ui, "Đã gửi", "150/300", "", Some(0.5));
-                metric_card_with_progress(ui, "Đã gửi", "300/300", "", Some(1.0));
-                metric_card_with_progress(ui, "Đã gửi", "0/300", "", Some(0.0));
+                metric_card_with_progress(ui, "Đã gửi", "0/300", "", None, ProgressColor::Quota);
+                metric_card_with_progress(
+                    ui,
+                    "Đã gửi",
+                    "150/300",
+                    "",
+                    Some(0.5),
+                    ProgressColor::Quota,
+                );
+                metric_card_with_progress(
+                    ui,
+                    "Tỉ lệ",
+                    "100%",
+                    "",
+                    Some(1.0),
+                    ProgressColor::Success,
+                );
+                metric_card_with_progress(
+                    ui,
+                    "Kịch bản",
+                    "3/5",
+                    "",
+                    Some(0.6),
+                    ProgressColor::Accent,
+                );
+                metric_card_with_progress(
+                    ui,
+                    "Đã gửi",
+                    "0/300",
+                    "",
+                    Some(0.0),
+                    ProgressColor::Quota,
+                );
             });
         });
         // Restore

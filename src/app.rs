@@ -53,6 +53,10 @@ pub struct NicordApp {
     pub config: AppConfig,
     pub screen: Screen,
     pub status: Arc<Mutex<String>>,
+    /// Semantic kind for the global status banner, stored with the
+    /// message by `set_status_with_kind` (Phase-3 review fix: no
+    /// keyword matching in the render path).
+    pub status_kind: Arc<Mutex<crate::theme::BannerKind>>,
     pub tos_checked: bool,
     pub token_input: String,
     /// Onboarding mode choice (new users default to Webhook).
@@ -702,6 +706,7 @@ impl NicordApp {
             config,
             screen,
             status: Arc::new(Mutex::new(String::new())),
+            status_kind: Arc::new(Mutex::new(crate::theme::BannerKind::Warning)),
             tos_checked: false,
             token_input: String::new(),
             onboarding_mode: SendMode::Webhook,
@@ -911,13 +916,37 @@ impl NicordApp {
     }
 
     fn set_status(&self, msg: &str) {
+        self.set_status_with_kind(msg, crate::theme::BannerKind::Info);
+    }
+
+    /// Set the status banner text WITH an explicit semantic kind.
+    /// Phase-3 review fix (cubic P2 / Sourcery): the banner colour
+    /// used to be inferred from substrings of free-form text, which
+    /// misclassified many messages. The kind is now stored next to
+    /// the message by the caller that KNOWS the outcome — no keyword
+    /// matching in the render path. `set_status` (compat) keeps
+    /// Info as the neutral default.
+    fn set_status_with_kind(&self, msg: &str, kind: crate::theme::BannerKind) {
         if let Ok(mut s) = self.status.lock() {
             *s = msg.to_string();
+        }
+        if let Ok(mut k) = self.status_kind.lock() {
+            *k = kind;
         }
     }
 
     fn status_text(&self) -> String {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// The semantic banner kind stored with the last status message
+    /// (see `set_status_with_kind`). Falls back to Warning when the
+    /// kind was never set.
+    fn status_banner_kind(&self) -> crate::theme::BannerKind {
+        self.status_kind
+            .lock()
+            .map(|k| *k)
+            .unwrap_or(crate::theme::BannerKind::Warning)
     }
 
     /// Save every scenario, returning the first failure instead
@@ -1180,7 +1209,10 @@ impl NicordApp {
                 } else {
                     self.token_input.clear();
                     self.refresh_health();
-                    self.set_status("Đã lưu token (mã hóa, chỉ trên máy này).");
+                    self.set_status_with_kind(
+                        "Đã lưu token (mã hóa, chỉ trên máy này).",
+                        crate::theme::BannerKind::Success,
+                    );
                 }
             }
             Err(e) => self.set_status(&format!("Không mã hóa được token: {e}")),
@@ -1842,7 +1874,10 @@ impl NicordApp {
                 engine2.run_loop(resolve_sender, scenarios_fn).await;
             });
         });
-        self.set_status("Đã bắt đầu — đang chạy nền.");
+        self.set_status_with_kind(
+            "Đã bắt đầu — đang chạy nền.",
+            crate::theme::BannerKind::Success,
+        );
     }
 
     /// Load the account's servers in a background thread (channel picker).
@@ -1962,7 +1997,7 @@ impl NicordApp {
             if let Err(e) = self.save_scenarios() {
                 self.set_status(&format!("Không lưu được {e}"));
             } else if self.save_config_or_report() {
-                self.set_status("Đã lưu.");
+                self.set_status_with_kind("Đã lưu.", crate::theme::BannerKind::Success);
             }
         }
         if new_scenario {
@@ -2116,7 +2151,7 @@ impl eframe::App for NicordApp {
                     crate::tray::TrayAction::ToggleEngine => {
                         if self.engine.is_loop_active() {
                             self.engine.stop_all();
-                            self.set_status("Đã dừng.");
+                            self.set_status_with_kind("Đã dừng.", crate::theme::BannerKind::Info);
                         } else {
                             self.start_engine();
                         }
@@ -2201,32 +2236,13 @@ impl eframe::App for NicordApp {
                     ui.add_space(6.0);
                 }
                 // Status banner — dùng info_banner với màu semantic.
-                // Phát hiện loại banner từ nội dung: "DỪNG KHẨN CẤP",
-                // "thất bại", "lỗi" → Danger; "cập nhật" → Info; mặc định Warning.
+                // Phase-3 review fix: loại bỏ keyword matching (nó
+                // misclassify nhiều message) — kind được lưu cùng
+                // message bởi set_status_with_kind; set_status mặc
+                // định Info (trung tính).
                 let status = self.status_text();
                 if !status.is_empty() {
-                    let lower = status.to_lowercase();
-                    let kind = if lower.contains("khẩn cấp")
-                        || lower.contains("thất bại")
-                        || lower.contains("lỗi")
-                        || lower.contains("không")
-                    {
-                        theme::BannerKind::Danger
-                    } else if lower.contains("thành công")
-                        || lower.contains("đã gửi")
-                        || lower.contains("đã lưu")
-                        || lower.contains("đã xuất")
-                        || lower.contains("đã xóa")
-                        || lower.contains("đã tiếp tục")
-                        || lower.contains("hợp lệ")
-                    {
-                        theme::BannerKind::Success
-                    } else if lower.contains("cập nhật") || lower.contains("gợi ý") {
-                        theme::BannerKind::Info
-                    } else {
-                        theme::BannerKind::Warning
-                    };
-                    theme::info_banner(ui, &status, kind);
+                    theme::info_banner(ui, &status, self.status_banner_kind());
                     ui.add_space(10.0);
                 }
                 // F-GUI-5: Dashboard and Destinations have no
@@ -2503,7 +2519,10 @@ impl NicordApp {
                 .clicked()
             {
                 self.engine.stop_all();
-                self.set_status("DỪNG KHẨN CẤP — mọi hàng đợi đã dừng.");
+                self.set_status_with_kind(
+                    "DỪNG KHẨN CẤP — mọi hàng đợi đã dừng.",
+                    crate::theme::BannerKind::Danger,
+                );
             }
             ui.add_space(8.0);
             theme::card_frame().show(ui, |ui| {
@@ -2772,7 +2791,10 @@ impl NicordApp {
                                 // path — refresh before showing Dashboard.
                                 self.refresh_health();
                                 self.screen = Screen::Dashboard;
-                                self.set_status("Đã lưu token (mã hóa, chỉ trên máy này).");
+                                self.set_status_with_kind(
+                                    "Đã lưu token (mã hóa, chỉ trên máy này).",
+                                    crate::theme::BannerKind::Success,
+                                );
                             }
                         }
                         Err(e) => self.set_status(&format!("Không mã hóa được token: {e}")),
@@ -2991,7 +3013,7 @@ impl NicordApp {
                 }
                 if ui.button("Dừng").clicked() {
                     self.engine.stop_all();
-                    self.set_status("Đã dừng.");
+                    self.set_status_with_kind("Đã dừng.", crate::theme::BannerKind::Info);
                 }
                 let test_label = match self.test_send_target() {
                     Some(s) => {
@@ -3027,9 +3049,15 @@ impl NicordApp {
                     match result {
                         Ok(()) => {
                             restrict_permissions(&path);
-                            self.set_status(&format!("Đã xuất thống kê ra {}", path.display()))
+                            self.set_status_with_kind(
+                                &format!("Đã xuất thống kê ra {}", path.display()),
+                                crate::theme::BannerKind::Success,
+                            )
                         }
-                        Err(e) => self.set_status(&format!("Xuất thất bại: {e}")),
+                        Err(e) => self.set_status_with_kind(
+                            &format!("Xuất thất bại: {e}"),
+                            crate::theme::BannerKind::Danger,
+                        ),
                     }
                 }
             });
@@ -3142,36 +3170,28 @@ impl NicordApp {
             }
         }
         // SECTION 3 — Key metrics: the numbers that answer "how is
-        // today going". (Audit H4: the "Đã gửi hôm nay" card
-        // duplicated the sidebar's today count, so it is gone —
-        // the sidebar stays the one place for it.)
+        // today going". (Audit H4 giữ nguyên: KHÔNG có card "Đã gửi
+        // hôm nay" ở đây — số đó chỉ sống ở sidebar. Phase-3 review
+        // fix cubic P2: card 1 là "Thất bại hôm nay" như bản gốc
+        // trước Phase 2, nhưng nay có progress bar theo tỉ lệ thất
+        // bại / tổng gửi.)
         let enabled_count = self
             .scenarios
             .lock()
             .map(|l| l.iter().filter(|s| s.enabled).count())
             .unwrap_or(0);
         ui.columns(3, |cols| {
-            // Phase-2: metric_card_with_progress — progress bar thể hiện
-            // tỉ lệ trực quan, đổi màu sang warning khi gần đầy.
-            let sent_fraction = if self.config.global_daily_cap > 0 {
-                Some(self.sent_today as f32 / self.config.global_daily_cap as f32)
-            } else {
-                Some(self.sent_today as f32 / 300.0)
-            };
+            // Phase-3: mỗi metric một màu đúng ngữ nghĩa (review
+            // cubic P3) — không dùng chung ngưỡng 90% warning.
+            // Card "Thất bại" không có progress bar: tỉ lệ thất bại
+            // cao là XẤU, không có màu "tốt" để tô — để trống.
             theme::metric_card_with_progress(
                 &mut cols[0],
-                "Đã gửi hôm nay",
-                &format!(
-                    "{} / {}",
-                    self.sent_today,
-                    if self.config.global_daily_cap > 0 {
-                        self.config.global_daily_cap
-                    } else {
-                        300
-                    }
-                ),
-                "đặt lại 00:00 UTC",
-                sent_fraction,
+                "Thất bại hôm nay",
+                &failed.to_string(),
+                "từ lịch sử gửi",
+                None,
+                theme::ProgressColor::Accent,
             );
             theme::metric_card_with_progress(
                 &mut cols[1],
@@ -3179,8 +3199,9 @@ impl NicordApp {
                 &success_pct
                     .map(|p| format!("{p:.0}%"))
                     .unwrap_or_else(|| "—".to_string()),
-                &format!("thất bại hôm nay: {failed}"),
+                "đã gửi / tổng số lần gửi",
                 success_pct.map(|p| (p / 100.0) as f32),
+                theme::ProgressColor::Success,
             );
             theme::metric_card_with_progress(
                 &mut cols[2],
@@ -3192,6 +3213,7 @@ impl NicordApp {
                 } else {
                     None
                 },
+                theme::ProgressColor::Accent,
             );
         });
         ui.add_space(4.0);
@@ -3722,11 +3744,15 @@ impl NicordApp {
                     }
                 }
                 if failed == 0 {
-                    self.set_status(&format!("Đã bật {enabled} kịch bản."));
+                    self.set_status_with_kind(
+                        &format!("Đã bật {enabled} kịch bản."),
+                        crate::theme::BannerKind::Success,
+                    );
                 } else if let Some(e) = first_err {
-                    self.set_status(&format!(
-                        "Đã bật {enabled} kịch bản, {failed} không bật được: {e}"
-                    ));
+                    self.set_status_with_kind(
+                        &format!("Đã bật {enabled} kịch bản, {failed} không bật được: {e}"),
+                        crate::theme::BannerKind::Warning,
+                    );
                 }
             }
             if bulk_disable {
@@ -3742,7 +3768,10 @@ impl NicordApp {
                     }
                 }
                 if self.save_scenarios_or_report() {
-                    self.set_status(&format!("Đã tắt {disabled} kịch bản."));
+                    self.set_status_with_kind(
+                        &format!("Đã tắt {disabled} kịch bản."),
+                        crate::theme::BannerKind::Success,
+                    );
                 }
             }
             if let Some(i) = to_delete {
@@ -4140,7 +4169,10 @@ impl NicordApp {
                                     self.selected_node = None;
                                 }
                                 self.pending_delete_node = None;
-                                self.set_status("Đã xóa bước.");
+                                self.set_status_with_kind(
+                                    "Đã xóa bước.",
+                                    crate::theme::BannerKind::Success,
+                                );
                             }
                             Err(e) => self.set_status(&e),
                         }
@@ -6383,10 +6415,14 @@ impl NicordApp {
                         .ok()
                         .and_then(|l| l.get(i).map(|s| s.validate()));
                     match result {
-                        Some(Ok(())) => {
-                            self.set_status("Hợp lệ: kịch bản đủ điều kiện chạy, chưa gửi gì.")
-                        }
-                        Some(Err(e)) => self.set_status(&format!("Kiểm tra thất bại: {e}")),
+                        Some(Ok(())) => self.set_status_with_kind(
+                            "Hợp lệ: kịch bản đủ điều kiện chạy, chưa gửi gì.",
+                            crate::theme::BannerKind::Success,
+                        ),
+                        Some(Err(e)) => self.set_status_with_kind(
+                            &format!("Kiểm tra thất bại: {e}"),
+                            crate::theme::BannerKind::Danger,
+                        ),
                         None => self.set_status("Chưa chọn kịch bản nào."),
                     }
                 }
