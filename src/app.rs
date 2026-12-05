@@ -3173,8 +3173,8 @@ impl NicordApp {
         // today going". (Audit H4 giữ nguyên: KHÔNG có card "Đã gửi
         // hôm nay" ở đây — số đó chỉ sống ở sidebar. Phase-3 review
         // fix cubic P2: card 1 là "Thất bại hôm nay" như bản gốc
-        // trước Phase 2, nhưng nay có progress bar theo tỉ lệ thất
-        // bại / tổng gửi.)
+        // trước Phase 2, không có progress bar — xem comment trong
+        // cột dưới.)
         let enabled_count = self
             .scenarios
             .lock()
