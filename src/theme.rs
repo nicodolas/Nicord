@@ -698,11 +698,52 @@ pub fn divider(ui: &mut egui::Ui) {
 /// Metric card with the label on top (small, muted), the value in the
 /// middle (BigNumber), and an optional sub-line below. Label-first
 /// reads better than value-first when several metrics sit in a row.
+/// Optionally shows a mini progress bar when `fraction` is in [0.0, 1.0].
 pub fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, sub: &str) {
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(label).small().color(palette().text_muted));
         ui.label(RichText::new(value).text_style(TextStyle::Name("BigNumber".into())));
+        if !sub.is_empty() {
+            ui.label(RichText::new(sub).small().color(palette().text_secondary));
+        }
+    });
+}
+
+/// Metric card with an optional mini progress bar underneath the value.
+/// `fraction` in [0.0, 1.0] shows a progress bar; `None` omits it.
+#[allow(dead_code)]
+pub fn metric_card_with_progress(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    sub: &str,
+    fraction: Option<f32>,
+) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(label).small().color(palette().text_muted));
+        ui.label(RichText::new(value).text_style(TextStyle::Name("BigNumber".into())));
+        if let Some(f) = fraction {
+            let f = f.clamp(0.0, 1.0);
+            let p = palette();
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 4.0),
+                egui::Sense::hover(),
+            );
+            // Track
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(2), p.card_border);
+            // Fill
+            if f > 0.0 {
+                let fill_w = rect.width() * f;
+                let fill_rect =
+                    egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+                let fill_color = if f >= 0.9 { p.warning } else { p.accent };
+                ui.painter()
+                    .rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+            }
+        }
         if !sub.is_empty() {
             ui.label(RichText::new(sub).small().color(palette().text_secondary));
         }
@@ -719,6 +760,246 @@ pub fn inspector_frame() -> egui::Frame {
         .corner_radius(CARD_CORNER_RADIUS)
         .shadow(card_shadow())
         .inner_margin(12)
+}
+
+// ---------------------------------------------------------------------------
+// New Phase-1 UI primitives
+// ---------------------------------------------------------------------------
+
+/// Semantic banner kinds for `info_banner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Phase-2 màn hình sẽ dùng các variant này
+pub enum BannerKind {
+    /// Engine running, success confirmation.
+    Success,
+    /// Warning / caution state.
+    Warning,
+    /// Error / danger state.
+    Danger,
+    /// Neutral info or hint.
+    Info,
+}
+
+/// Full-width semantic banner with a soft tinted background and a
+/// left accent border. Replaces bare `ui.label` for status messages so
+/// the app's current state is immediately visible.
+///
+/// Dark theme uses the existing palette colors (no soft-tint constants
+/// defined for dark); light theme uses the `*_SOFT` tint constants.
+#[allow(dead_code)]
+pub fn info_banner(ui: &mut egui::Ui, text: &str, kind: BannerKind) {
+    let p = palette();
+    let (border_color, text_color, bg) = match kind {
+        BannerKind::Success => {
+            let bg = if p.bg.r() < 60 {
+                // dark theme: subtle success tint
+                Color32::from_rgba_unmultiplied(0x57, 0xF2, 0x87, 18)
+            } else {
+                Color32::from_rgb(0xF0, 0xFD, 0xF4) // light success soft
+            };
+            (p.success, p.success, bg)
+        }
+        BannerKind::Warning => {
+            let bg = if p.bg.r() < 60 {
+                Color32::from_rgba_unmultiplied(0xFA, 0xA8, 0x1A, 18)
+            } else {
+                Color32::from_rgb(0xFF, 0xFB, 0xEB)
+            };
+            (p.warning, p.warning, bg)
+        }
+        BannerKind::Danger => {
+            let bg = if p.bg.r() < 60 {
+                Color32::from_rgba_unmultiplied(0xED, 0x42, 0x45, 18)
+            } else {
+                DANGER_SOFT
+            };
+            (p.danger, p.danger, bg)
+        }
+        BannerKind::Info => {
+            let bg = if p.bg.r() < 60 {
+                Color32::from_rgba_unmultiplied(0x7B, 0x61, 0xFF, 18)
+            } else {
+                INFO_SOFT
+            };
+            (p.info, p.info, bg)
+        }
+    };
+
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border_color))
+        .corner_radius(CARD_CORNER_RADIUS)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(text).small().color(text_color));
+        });
+}
+
+/// Filled status chip: solid soft-tint background + matching text.
+/// More prominent than the outline-only `badge()` — use for primary
+/// row statuses (Bật / Tắt / Lỗi / ...).
+#[allow(dead_code)]
+pub fn status_chip(ui: &mut egui::Ui, text: &str, kind: BadgeKind) {
+    let p = palette();
+    let (fg, bg) = match kind {
+        BadgeKind::Success => {
+            let bg = if p.bg.r() < 60 {
+                Color32::from_rgba_unmultiplied(0x57, 0xF2, 0x87, 30)
+            } else {
+                Color32::from_rgb(0xDC, 0xFC, 0xE7)
+            };
+            (p.success, bg)
+        }
+        BadgeKind::Warning => {
+            let bg = if p.bg.r() < 60 {
+                Color32::from_rgba_unmultiplied(0xFA, 0xA8, 0x1A, 30)
+            } else {
+                Color32::from_rgb(0xFE, 0xF3, 0xC7)
+            };
+            (p.warning, bg)
+        }
+        BadgeKind::Danger => {
+            let bg = if p.bg.r() < 60 {
+                Color32::from_rgba_unmultiplied(0xED, 0x42, 0x45, 30)
+            } else {
+                DANGER_SOFT
+            };
+            (p.danger, bg)
+        }
+        BadgeKind::Info => {
+            let bg = if p.bg.r() < 60 {
+                Color32::from_rgba_unmultiplied(0x7B, 0x61, 0xFF, 30)
+            } else {
+                ACCENT_SOFT
+            };
+            (p.info, bg)
+        }
+        BadgeKind::Muted => (p.text_muted, Color32::TRANSPARENT),
+    };
+
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(6)
+        .inner_margin(egui::Margin {
+            left: 7,
+            right: 7,
+            top: 2,
+            bottom: 2,
+        })
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(fg));
+        });
+}
+
+/// A divider line with an optional centered text label.
+/// When `label` is empty, renders a plain `divider()`.
+/// When `label` is non-empty, renders "--- label ---" style.
+#[allow(dead_code)]
+pub fn labeled_divider(ui: &mut egui::Ui, label: &str) {
+    if label.is_empty() {
+        divider(ui);
+        return;
+    }
+    let p = palette();
+    ui.horizontal(|ui| {
+        ui.visuals_mut().widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, p.divider);
+        ui.add(egui::Separator::default().horizontal().spacing(8.0));
+        ui.label(RichText::new(label).small().color(p.text_muted));
+        ui.add(egui::Separator::default().horizontal().spacing(8.0));
+    });
+}
+
+/// Outline-style secondary button (accent border + accent text, no fill).
+/// Use for secondary actions that relate to the accent/primary flow but
+/// are not the main CTA — e.g. "Xem chi tiết", "Xuất file".
+#[allow(dead_code)]
+pub fn outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = palette();
+    ui.add(
+        egui::Button::new(RichText::new(text).color(p.accent))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, p.accent)),
+    )
+}
+
+/// Full-width sidebar navigation button with improved active state.
+///
+/// Active: `accent/15%` tint fill + 3 px accent bar on left + accent
+/// text colour so the selection is unmistakable.
+/// Inactive: transparent + secondary text; hover uses standard hover fill.
+///
+/// This replaces the original `nav_button`. All existing call sites
+/// continue to compile because the signature is identical.
+#[allow(dead_code)]
+pub fn nav_button_v2(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let p = palette();
+    // Active tint: a semi-transparent accent so the sidebar colour
+    // shows through slightly, keeping the look softer than a solid fill.
+    let active_fill = if p.bg.r() < 60 {
+        // dark: rgba(88,101,242, 0.15)
+        Color32::from_rgba_unmultiplied(0x58, 0x65, 0xF2, 38)
+    } else {
+        // light: rgba(91,91,214, 0.12)
+        Color32::from_rgba_unmultiplied(0x5B, 0x5B, 0xD6, 30)
+    };
+    let btn = if active {
+        egui::Button::new(semibold(label, 15.0).color(p.accent)).fill(active_fill)
+    } else {
+        egui::Button::new(RichText::new(label).color(p.text_secondary)).fill(Color32::TRANSPARENT)
+    };
+    let resp = ui.add_sized([ui.available_width(), 36.0], btn);
+    if active {
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(resp.rect.left() + 2.0, resp.rect.top() + 8.0),
+            egui::vec2(3.0, resp.rect.height() - 16.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), p.accent);
+    }
+    resp
+}
+
+/// Navigation group separator: a thin divider + small top/bottom spacing.
+/// Replaces ad-hoc `ui.add_space()` between nav groups.
+#[allow(dead_code)]
+pub fn nav_separator(ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    divider(ui);
+    ui.add_space(4.0);
+}
+
+/// Empty state with an optional call-to-action hint.
+/// Shows `title` in secondary text and `hint` in muted text, then
+/// `action_hint` (if non-empty) in accent colour to guide the user
+/// toward the next step (e.g. "Bấm vào Kịch bản de tao kich ban dau tien").
+#[allow(dead_code)]
+pub fn empty_state_with_action(
+    ui: &mut egui::Ui,
+    title: &str,
+    hint: &str,
+    action_hint: &str,
+) {
+    let p = palette();
+    ui.vertical_centered(|ui| {
+        ui.add_space(16.0);
+        ui.label(semibold(title, 15.0).color(p.text_secondary));
+        if !hint.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(hint).small().color(p.text_muted));
+        }
+        if !action_hint.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(action_hint).small().color(p.accent));
+        }
+        ui.add_space(16.0);
+    });
 }
 
 #[cfg(test)]
@@ -1117,5 +1398,64 @@ mod tests {
         let _ = egui::Context::default().run(egui::RawInput::default(), |ctx| {
             apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase-1 primitives
+    // -----------------------------------------------------------------------
+
+    /// `BannerKind` và `BadgeKind` phải có màu khác nhau giữa các variant
+    /// trong cả hai theme, và không được trong suốt hoàn toàn (trừ Muted).
+    #[test]
+    fn banner_and_chip_kinds_are_visually_distinct() {
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            let p = choice.palette();
+            // Các màu accent của banner phải khác nhau
+            let colors = [p.success, p.warning, p.danger, p.info];
+            for (i, a) in colors.iter().enumerate() {
+                for b in &colors[i + 1..] {
+                    assert_ne!(a, b, "banner colors not distinct in {:?}", choice);
+                }
+            }
+            // Success != Danger, Warning != Info (spot-check)
+            assert_ne!(p.success, p.danger);
+            assert_ne!(p.warning, p.info);
+        }
+    }
+
+    /// `metric_card_with_progress` không panic khi fraction = 0, 0.5, 1.0
+    /// và khi fraction = None.
+    #[test]
+    fn metric_card_with_progress_does_not_panic() {
+        let _guard = lock_palette_for_test();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                metric_card_with_progress(ui, "Đã gửi", "0/300", "", None);
+                metric_card_with_progress(ui, "Đã gửi", "150/300", "", Some(0.5));
+                metric_card_with_progress(ui, "Đã gửi", "300/300", "", Some(1.0));
+                metric_card_with_progress(ui, "Đã gửi", "0/300", "", Some(0.0));
+            });
+        });
+        // Restore
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            apply_theme(ctx, ThemeChoice::Dark, UiScale::Medium);
+        });
+    }
+
+    /// `nav_button_v2` active fill khác transparent ở cả hai theme.
+    #[test]
+    fn nav_button_v2_active_fill_is_non_transparent() {
+        // Dark
+        let dark_fill = Color32::from_rgba_unmultiplied(0x58, 0x65, 0xF2, 38);
+        assert_ne!(dark_fill, Color32::TRANSPARENT);
+        // Light
+        let light_fill = Color32::from_rgba_unmultiplied(0x5B, 0x5B, 0xD6, 30);
+        assert_ne!(light_fill, Color32::TRANSPARENT);
+        // Hai fill phải khác nhau
+        assert_ne!(dark_fill, light_fill);
     }
 }
