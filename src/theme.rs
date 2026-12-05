@@ -727,10 +727,8 @@ pub fn metric_card_with_progress(
         if let Some(f) = fraction {
             let f = f.clamp(0.0, 1.0);
             let p = palette();
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 4.0),
-                egui::Sense::hover(),
-            );
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
             // Track
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(2), p.card_border);
@@ -908,8 +906,7 @@ pub fn labeled_divider(ui: &mut egui::Ui, label: &str) {
     }
     let p = palette();
     ui.horizontal(|ui| {
-        ui.visuals_mut().widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, p.divider);
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.divider);
         ui.add(egui::Separator::default().horizontal().spacing(8.0));
         ui.label(RichText::new(label).small().color(p.text_muted));
         ui.add(egui::Separator::default().horizontal().spacing(8.0));
@@ -980,12 +977,7 @@ pub fn nav_separator(ui: &mut egui::Ui) {
 /// `action_hint` (if non-empty) in accent colour to guide the user
 /// toward the next step (e.g. "Bấm vào Kịch bản de tao kich ban dau tien").
 #[allow(dead_code)]
-pub fn empty_state_with_action(
-    ui: &mut egui::Ui,
-    title: &str,
-    hint: &str,
-    action_hint: &str,
-) {
+pub fn empty_state_with_action(ui: &mut egui::Ui, title: &str, hint: &str, action_hint: &str) {
     let p = palette();
     ui.vertical_centered(|ui| {
         ui.add_space(16.0);
