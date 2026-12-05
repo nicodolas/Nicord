@@ -572,6 +572,10 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 /// covers Latin + Vietnamese + common punctuation, so the bar is the
 /// active indicator). Inactive items are transparent with secondary
 /// text; hover uses the standard widget hover fill.
+///
+/// Superseded by `nav_button_v2` (Phase 2 redesign): retained for
+/// reference and to avoid breaking any external caller.
+#[allow(dead_code)]
 pub fn nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let p = palette();
     let btn = if active {
@@ -666,6 +670,10 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, description: &str) {
 
 /// Empty state: a centered title + hint for lists with no rows.
 /// Callers add their own action button underneath when one exists.
+///
+/// Superseded by `empty_state_with_action` (Phase 2 redesign):
+/// retained for reference.
+#[allow(dead_code)]
 pub fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(10.0);
@@ -698,7 +706,10 @@ pub fn divider(ui: &mut egui::Ui) {
 /// Metric card with the label on top (small, muted), the value in the
 /// middle (BigNumber), and an optional sub-line below. Label-first
 /// reads better than value-first when several metrics sit in a row.
-/// Optionally shows a mini progress bar when `fraction` is in [0.0, 1.0].
+///
+/// Superseded by `metric_card_with_progress` (Phase 2 redesign):
+/// retained for reference.
+#[allow(dead_code)]
 pub fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, sub: &str) {
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());

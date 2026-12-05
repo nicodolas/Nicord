@@ -2200,18 +2200,33 @@ impl eframe::App for NicordApp {
                     });
                     ui.add_space(6.0);
                 }
-                // Status banner (same message as before, now in a card).
+                // Status banner — dùng info_banner với màu semantic.
+                // Phát hiện loại banner từ nội dung: "DỪNG KHẨN CẤP",
+                // "thất bại", "lỗi" → Danger; "cập nhật" → Info; mặc định Warning.
                 let status = self.status_text();
                 if !status.is_empty() {
-                    egui::Frame::new()
-                        .fill(theme::palette().card)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::palette().warning))
-                        .corner_radius(8)
-                        .inner_margin(10)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(&status).color(theme::palette().warning));
-                        });
+                    let lower = status.to_lowercase();
+                    let kind = if lower.contains("khẩn cấp")
+                        || lower.contains("thất bại")
+                        || lower.contains("lỗi")
+                        || lower.contains("không")
+                    {
+                        theme::BannerKind::Danger
+                    } else if lower.contains("thành công")
+                        || lower.contains("đã gửi")
+                        || lower.contains("đã lưu")
+                        || lower.contains("đã xuất")
+                        || lower.contains("đã xóa")
+                        || lower.contains("đã tiếp tục")
+                        || lower.contains("hợp lệ")
+                    {
+                        theme::BannerKind::Success
+                    } else if lower.contains("cập nhật") || lower.contains("gợi ý") {
+                        theme::BannerKind::Info
+                    } else {
+                        theme::BannerKind::Warning
+                    };
+                    theme::info_banner(ui, &status, kind);
                     ui.add_space(10.0);
                 }
                 // F-GUI-5: Dashboard and Destinations have no
@@ -2452,15 +2467,15 @@ impl NicordApp {
                         (t(self.lang(), "nav.destinations"), Screen::Destinations),
                         (t(self.lang(), "nav.logs"), Screen::Logs),
                     ] {
-                        if theme::nav_button(ui, label, self.screen == screen).clicked() {
+                        if theme::nav_button_v2(ui, label, self.screen == screen).clicked() {
                             self.screen = screen;
                         }
                         ui.add_space(4.0);
                     }
-                    ui.add_space(8.0);
+                    theme::nav_separator(ui);
                     theme::nav_section_label(ui, "HỆ THỐNG");
                     ui.add_space(4.0);
-                    if theme::nav_button(
+                    if theme::nav_button_v2(
                         ui,
                         t(self.lang(), "nav.settings"),
                         self.screen == Screen::Settings,
@@ -2952,7 +2967,8 @@ impl NicordApp {
                 } else {
                     theme::BadgeKind::Muted
                 };
-                theme::badge(ui, &engine_status, kind);
+                // Phase-2: status_chip có nền tint màu rõ hơn badge viền
+                theme::status_chip(ui, &engine_status, kind);
                 ui.label(
                     RichText::new(&mode_text)
                         .small()
@@ -3135,25 +3151,47 @@ impl NicordApp {
             .map(|l| l.iter().filter(|s| s.enabled).count())
             .unwrap_or(0);
         ui.columns(3, |cols| {
-            theme::metric_card(
+            // Phase-2: metric_card_with_progress — progress bar thể hiện
+            // tỉ lệ trực quan, đổi màu sang warning khi gần đầy.
+            let sent_fraction = if self.config.global_daily_cap > 0 {
+                Some(self.sent_today as f32 / self.config.global_daily_cap as f32)
+            } else {
+                Some(self.sent_today as f32 / 300.0)
+            };
+            theme::metric_card_with_progress(
                 &mut cols[0],
-                "Thất bại hôm nay",
-                &failed.to_string(),
-                "từ lịch sử gửi",
+                "Đã gửi hôm nay",
+                &format!(
+                    "{} / {}",
+                    self.sent_today,
+                    if self.config.global_daily_cap > 0 {
+                        self.config.global_daily_cap
+                    } else {
+                        300
+                    }
+                ),
+                "đặt lại 00:00 UTC",
+                sent_fraction,
             );
-            theme::metric_card(
+            theme::metric_card_with_progress(
                 &mut cols[1],
                 "Tỉ lệ thành công",
                 &success_pct
                     .map(|p| format!("{p:.0}%"))
                     .unwrap_or_else(|| "—".to_string()),
-                "đã gửi / tổng số lần gửi",
+                &format!("thất bại hôm nay: {failed}"),
+                success_pct.map(|p| (p / 100.0) as f32),
             );
-            theme::metric_card(
+            theme::metric_card_with_progress(
                 &mut cols[2],
                 "Kịch bản đang bật",
                 &format!("{enabled_count} / {count}"),
                 "kịch bản",
+                if count > 0 {
+                    Some(enabled_count as f32 / count as f32)
+                } else {
+                    None
+                },
             );
         });
         ui.add_space(4.0);
@@ -3233,10 +3271,11 @@ impl NicordApp {
                 "5 lần gửi mới nhất. Xem đầy đủ trong Lịch sử.",
             );
             if activity.is_empty() {
-                theme::empty_state(
+                theme::empty_state_with_action(
                     ui,
                     "Chưa có hoạt động nào",
                     "Lịch sử gửi sẽ hiện ở đây sau lần gửi đầu tiên.",
+                    "Bật engine và chạy lần đầu để thấy kết quả tại đây.",
                 );
             } else {
                 for row in &activity {
@@ -3247,7 +3286,7 @@ impl NicordApp {
                             "deleted" => theme::BadgeKind::Muted,
                             _ => theme::BadgeKind::Muted,
                         };
-                        theme::badge(ui, log_status_label(&row.status), kind);
+                        theme::status_chip(ui, log_status_label(&row.status), kind);
                         ui.label(
                             RichText::new(&row.created_at)
                                 .small()
@@ -3292,8 +3331,13 @@ impl NicordApp {
                 })
                 .unwrap_or_default();
             if rows.is_empty() {
-                ui.label("Chưa có kịch bản nào. Vào Soạn kịch bản -> Kịch bản mới.");
-                ui.add_space(8.0);
+                theme::empty_state_with_action(
+                    ui,
+                    "Chưa có kịch bản nào",
+                    "Tạo kịch bản đầu tiên để bắt đầu gửi tin tự động.",
+                    "Bấm vào \"Kịch bản\" trên thanh bên để tạo mới.",
+                );
+                ui.add_space(4.0);
                 if theme::primary_button(ui, "Tạo kịch bản").clicked() {
                     self.screen = Screen::Builder;
                 }
@@ -3301,7 +3345,8 @@ impl NicordApp {
                 let mut edit: Option<usize> = None;
                 for (i, name, enabled, schedule, next) in &rows {
                     ui.horizontal(|ui| {
-                        theme::badge(
+                        // Phase-2: status_chip có nền tint màu
+                        theme::status_chip(
                             ui,
                             if *enabled {
                                 "Đang bật"
@@ -6672,10 +6717,11 @@ impl NicordApp {
                     }
                     ui.add_space(6.0);
                     if dests.is_empty() {
-                        theme::empty_state(
+                        theme::empty_state_with_action(
                             ui,
                             "Chưa có đích đến nào",
-                            "Thêm webhook đầu tiên của bạn để gửi tới nhiều kênh.",
+                            "Thêm webhook đầu tiên để gửi tới nhiều kênh.",
+                            "Bấm \"+ Thêm đích đến\" phía trên.",
                         );
                     }
                     for dest in &dests {
@@ -6698,14 +6744,10 @@ impl NicordApp {
                                 }
                             }
                         };
-                        // Two rows, like the scenario rows: badge +
-                        // name on the first, actions below. Badge +
-                        // name + right-aligned actions in one row
-                        // squeezed the name at narrow windows
-                        // (verified at 900 px: "Đích đến mới"
-                        // rendered as "Đích đ").
+                        // Two rows, like the scenario rows: status_chip +
+                        // name on the first, actions below.
                         ui.horizontal(|ui| {
-                            theme::badge(ui, state_text, state_kind);
+                            theme::status_chip(ui, state_text, state_kind);
                             if ui
                                 .selectable_label(selected, dest.display_name())
                                 .on_hover_text(dest.display_name())
@@ -7378,10 +7420,11 @@ impl NicordApp {
                 }
                 if rows.is_empty() {
                     theme::card(ui, |ui| {
-                        theme::empty_state(
+                        theme::empty_state_with_action(
                             ui,
                             "Chưa có lịch sử",
                             "Lịch sử gửi sẽ hiện ở đây sau lần gửi đầu tiên.",
+                            "Bật engine và gửi thử để thấy kết quả tại đây.",
                         );
                     });
                 } else {
@@ -7428,7 +7471,12 @@ impl NicordApp {
                                         15.0,
                                     ))
                                     .on_hover_text(&row.scenario_name);
-                                    theme::badge(ui, log_status_label(&row.status), status_kind);
+                                    // Phase-2: status_chip có nền tint màu
+                                    theme::status_chip(
+                                        ui,
+                                        log_status_label(&row.status),
+                                        status_kind,
+                                    );
                                     if theme::ghost_button(ui, t(self.lang(), "logs.detail_btn"))
                                         .clicked()
                                     {
