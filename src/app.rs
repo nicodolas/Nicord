@@ -132,11 +132,24 @@ pub struct NicordApp {
     pub sched_draft_for: Option<(usize, String)>,
     pub sched_draft: Option<(Option<Schedule>, String)>,
     pub sent_today: u32,
-    /// When `sent_today` was last re-read from the database. The
-    /// count is refreshed at most every 5 seconds (see `update()`):
-    /// the query costs ~3.3 ms over 10k rows, and running it every
-    /// frame at 60 fps was pure waste.
+    pub failed_today: u32,
+    pub last_send_time_cache: Option<String>,
+    pub sent_by_dest_cache: std::collections::HashMap<String, u32>,
+    pub week_counts_cache: Vec<(String, u32, u32)>,
+    /// When `sent_today` (and sibling Dashboard stats) was last
+    /// re-read from the database. Refreshed at most every 5 seconds
+    /// (see `update()`).
     pub sent_today_updated: std::time::Instant,
+    /// Cached destinations list (refreshed at most every 5 s or on
+    /// destination mutation), avoiding per-frame SQLite + JSON
+    /// deserialization on Dashboard, Destinations, and Logs.
+    pub destinations_cache: Vec<Destination>,
+    pub destinations_updated: std::time::Instant,
+    /// Cached Logs screen query (refreshed every 5 s or when filters
+    /// change / logs mutate).
+    pub logs_cache: Result<Vec<crate::store::LogRow>, String>,
+    pub logs_cache_key: (String, String, String, String),
+    pub logs_cache_updated: std::time::Instant,
     /// Display-only cache of next-run times (see `NextRunCache`).
     /// Session-only: recomputed from the schedules, never saved.
     pub next_run_cache: NextRunCache,
@@ -737,7 +750,17 @@ impl NicordApp {
             sched_draft_for: None,
             sched_draft: None,
             sent_today: sent_today_init,
-            sent_today_updated: std::time::Instant::now(),
+            failed_today: 0,
+            last_send_time_cache: None,
+            sent_by_dest_cache: std::collections::HashMap::new(),
+            week_counts_cache: Vec::new(),
+            // Ancient: the first frame populates all Dashboard stats.
+            sent_today_updated: std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            destinations_cache: Vec::new(),
+            destinations_updated: std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            logs_cache: Ok(Vec::new()),
+            logs_cache_key: (String::new(), String::new(), String::new(), String::new()),
+            logs_cache_updated: std::time::Instant::now() - std::time::Duration::from_secs(3600),
             next_run_cache: NextRunCache::default(),
             timeline_cache: Vec::new(),
             // Ancient: the first Dashboard frame computes it.
@@ -2075,13 +2098,15 @@ impl eframe::App for NicordApp {
         }
         // Mirror sound settings for engine threads (cheap, idempotent).
         crate::notify::sync_settings(self.config.sound_enabled, self.config.sound_on_success);
-        // "Sent today" is the persisted count, not a memory counter.
-        // Refreshed at most every 5 s: the query is a full scan
-        // (~3.3 ms over 10k rows, measured) and the Dashboard only
-        // needs a recent number, not a per-frame one. At 60 fps this
-        // cuts ~3,600 queries/minute to 12.
+        // Dashboard persisted stats, refreshed at most every 5 s:
+        // avoids running multiple SQLite scans/aggregations per frame
+        // at 60 fps while keeping the Dashboard fresh.
         if self.sent_today_updated.elapsed() >= std::time::Duration::from_secs(5) {
             self.sent_today = self.store.count_sends_today();
+            self.failed_today = self.store.count_status_today("failed");
+            self.last_send_time_cache = self.store.last_send_time();
+            self.sent_by_dest_cache = self.store.count_sends_today_by_destination();
+            self.week_counts_cache = self.store.counts_by_day(7).unwrap_or_default();
             self.sent_today_updated = std::time::Instant::now();
         }
         // Scheduled automatic backups (Group 3): the due check
@@ -2305,6 +2330,27 @@ impl NicordApp {
             .next_runs(&scenarios, chrono::Local::now())
     }
 
+    /// Cached destinations list (5 s TTL, invalidated on writes).
+    fn cached_destinations(&mut self) -> Vec<Destination> {
+        if self.destinations_updated.elapsed() >= std::time::Duration::from_secs(5) {
+            self.destinations_cache = self.store.load_destinations().unwrap_or_default();
+            self.destinations_updated = std::time::Instant::now();
+        }
+        self.destinations_cache.clone()
+    }
+
+    fn invalidate_destinations_cache(&mut self) {
+        self.destinations_updated =
+            std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        self.timeline_updated = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+    }
+
+    fn invalidate_logs_cache(&mut self) {
+        self.logs_cache_updated = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        self.sent_today_updated = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        self.activity_updated = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+    }
+
     /// Recompute the Dashboard timeline at most every 30 s. The
     /// computation walks each enabled scenario's schedule forward
     /// (a sparse cron costs ~38 ms per step), so it must not run
@@ -2318,14 +2364,8 @@ impl NicordApp {
             .lock()
             .map(|l| l.to_vec())
             .unwrap_or_default();
-        let destinations = self.store.load_destinations().unwrap_or_default();
-        let mut sent_by_dest = std::collections::HashMap::new();
-        for d in &destinations {
-            sent_by_dest.insert(
-                d.id.clone(),
-                self.store.count_sends_today_for_destination(&d.id),
-            );
-        }
+        let destinations = self.cached_destinations();
+        let sent_by_dest = self.store.count_sends_today_by_destination();
         let is_webhook = self.config.send_mode == SendMode::Webhook;
         let global_cap = self.config.global_daily_cap;
         self.timeline_cache = crate::timeline::upcoming_runs(
@@ -2360,7 +2400,7 @@ impl NicordApp {
     /// painter (no chart dependency). Days with no history show
     /// no bars; the value labels show exact counts.
     fn show_week_chart(&self, ui: &mut egui::Ui) {
-        let counts = self.store.counts_by_day(7).unwrap_or_default();
+        let counts = &self.week_counts_cache;
         let today = chrono::Utc::now().date_naive();
         let mut days: Vec<(String, u32, u32)> = Vec::new();
         for back in (0..7).rev() {
@@ -2808,16 +2848,16 @@ impl NicordApp {
     /// destination — health + last check (webhook mode), last send,
     /// persisted failures today, and the next scheduled run.
     fn show_destination_card(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         next_text: &str,
         next_runs: &std::collections::HashMap<String, chrono::DateTime<chrono::Local>>,
     ) {
         let is_webhook = self.config.send_mode == SendMode::Webhook;
-        let failed_today = self.store.count_status_today("failed");
+        let failed_today = self.failed_today;
         let last_send = self
-            .store
-            .last_send_time()
+            .last_send_time_cache
+            .clone()
             .unwrap_or_else(|| "Chưa gửi lần nào".to_string());
         if self.engine.is_globally_paused() {
             theme::card(ui, |ui| {
@@ -2830,10 +2870,14 @@ impl NicordApp {
             });
             ui.add_space(8.0);
         }
+        let dests = if is_webhook {
+            self.cached_destinations()
+        } else {
+            Vec::new()
+        };
         theme::card(ui, |ui| {
             theme::section_title(ui, t(self.lang(), "dash.destination"));
             if is_webhook {
-                let dests = self.store.load_destinations().unwrap_or_default();
                 if dests.is_empty() {
                     theme::muted(
                         ui,
@@ -2841,7 +2885,7 @@ impl NicordApp {
                     );
                 }
                 for dest in &dests {
-                    let sent = self.store.count_sends_today_for_destination(&dest.id);
+                    let sent = self.sent_by_dest_cache.get(&dest.id).copied().unwrap_or(0);
                     let state_color = if !dest.enabled {
                         theme::palette().text_secondary
                     } else if dest.failure_state.is_paused() {
@@ -2934,7 +2978,7 @@ impl NicordApp {
         // failure counter still exists on the engine for live
         // status; the "Deleted" card below is honestly labeled
         // session-only.)
-        let failed = self.store.count_status_today("failed");
+        let failed = self.failed_today;
         let deleted = self.engine.deleted_count();
         let total = self.sent_today + failed;
         let success_pct = if total == 0 {
@@ -6690,6 +6734,7 @@ impl NicordApp {
         draft.updated_at = Some(chrono::Utc::now().to_rfc3339());
         match self.store.save_destination(&draft) {
             Ok(()) => {
+                self.invalidate_destinations_cache();
                 self.dest_selected_id = Some(draft.id.clone());
                 self.dest_draft = Some(draft);
                 self.dest_url_input.clear();
@@ -6720,7 +6765,7 @@ impl NicordApp {
             });
             return;
         }
-        let dests = self.store.load_destinations().unwrap_or_default();
+        let dests = self.cached_destinations();
         let max_allowed = self
             .config
             .max_destinations
@@ -6822,6 +6867,7 @@ impl NicordApp {
                                     if self.dest_selected_id.as_deref() == Some(dest.id.as_str()) {
                                         self.dest_draft = Some(updated);
                                     }
+                                    self.invalidate_destinations_cache();
                                 }
                             }
                         });
@@ -7098,6 +7144,7 @@ impl NicordApp {
                         copy.created_at = Some(now.clone());
                         copy.updated_at = Some(now);
                         if self.store.save_destination(&copy).is_ok() {
+                            self.invalidate_destinations_cache();
                             self.dest_selected_id = Some(copy.id.clone());
                             self.dest_draft = Some(copy);
                             self.dest_url_input.clear();
@@ -7201,6 +7248,9 @@ impl NicordApp {
                                 "xóa được đích đến",
                                 self.store.delete_destination(&confirm_id),
                             );
+                            if dest_deleted {
+                                self.invalidate_destinations_cache();
+                            }
                             self.dest_delete_confirm = None;
                             self.dest_selected_id = None;
                             self.dest_draft = None;
@@ -7232,7 +7282,7 @@ impl NicordApp {
         // dropdown and the manual-delete check below (two loads
         // per frame before; each parses every destination row).
         let log_dests = if self.config.send_mode == SendMode::Webhook {
-            self.store.load_destinations().unwrap_or_default()
+            self.cached_destinations()
         } else {
             Vec::new()
         };
@@ -7395,28 +7445,37 @@ impl NicordApp {
             });
         });
         ui.add_space(12.0);
-        let log_status = if self.log_status_filter.is_empty() {
-            None
-        } else {
-            Some(self.log_status_filter.clone())
-        };
-        let log_scenario = if self.log_scenario_filter.is_empty() {
-            None
-        } else {
-            Some(self.log_scenario_filter.clone())
-        };
-        let log_channel = if self.log_channel_filter.is_empty() {
-            None
-        } else {
-            Some(self.log_channel_filter.clone())
-        };
-        match self.store.query_logs(
-            100,
-            &self.log_filter.clone(),
-            log_status.as_deref(),
-            log_scenario.as_deref(),
-            log_channel.as_deref(),
-        ) {
+        let cache_key = (
+            self.log_filter.clone(),
+            self.log_status_filter.clone(),
+            self.log_scenario_filter.clone(),
+            self.log_channel_filter.clone(),
+        );
+        if self.logs_cache_key != cache_key
+            || self.logs_cache_updated.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            let log_status = if cache_key.1.is_empty() {
+                None
+            } else {
+                Some(cache_key.1.as_str())
+            };
+            let log_scenario = if cache_key.2.is_empty() {
+                None
+            } else {
+                Some(cache_key.2.as_str())
+            };
+            let log_channel = if cache_key.3.is_empty() {
+                None
+            } else {
+                Some(cache_key.3.as_str())
+            };
+            self.logs_cache =
+                self.store
+                    .query_logs(100, &cache_key.0, log_status, log_scenario, log_channel);
+            self.logs_cache_key = cache_key;
+            self.logs_cache_updated = std::time::Instant::now();
+        }
+        match self.logs_cache.clone() {
             Ok(rows) => {
                 // Detail view (Group 3): the full detail text is
                 // selectable (copyable), plus the metadata the rows
@@ -7948,7 +8007,10 @@ impl NicordApp {
             if theme::ghost_button(ui, prune_now_label).clicked() {
                 match self.store.prune_logs(self.config.log_retention_days) {
                     Ok(0) => self.set_status("Không có lịch sử cũ cần xóa."),
-                    Ok(n) => self.set_status(&format!("Đã xóa {n} dòng lịch sử cũ.")),
+                    Ok(n) => {
+                        self.invalidate_logs_cache();
+                        self.set_status(&format!("Đã xóa {n} dòng lịch sử cũ."));
+                    }
                     Err(e) => self.set_status(&format!("Dọn dẹp thất bại: {e}")),
                 }
             }

@@ -1129,11 +1129,11 @@ mod tests {
         };
         // Equal → no update.
         assert!(
-            !(Version {
+            Version {
                 major: 1,
                 minor: 2,
                 patch: 3
-            } > cur)
+            } <= cur
         );
         // Newer patch/minor/major → update.
         assert!(
@@ -1159,18 +1159,18 @@ mod tests {
         );
         // Older → no update.
         assert!(
-            !(Version {
+            Version {
                 major: 1,
                 minor: 2,
                 patch: 2
-            } > cur)
+            } <= cur
         );
         assert!(
-            !(Version {
+            Version {
                 major: 0,
                 minor: 9,
                 patch: 9
-            } > cur)
+            } <= cur
         );
     }
 

@@ -246,11 +246,7 @@ impl WebhookClient {
     /// as unusable instead of crashing. The build used to `expect`,
     /// which panicked on the engine thread.
     pub fn new(url: WebhookUrl, username_override: &str) -> Option<Self> {
-        let http = Client::builder()
-            .user_agent("Nicord/0.1.0 (personal use)")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .ok()?;
+        let http = crate::discord::shared_http_client()?;
         Some(Self {
             url,
             http,

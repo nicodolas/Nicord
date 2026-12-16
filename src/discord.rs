@@ -303,13 +303,32 @@ impl std::fmt::Debug for DiscordClient {
     }
 }
 
+static SHARED_DISCORD_HTTP: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+
+pub(crate) fn shared_http_client() -> Option<Client> {
+    SHARED_DISCORD_HTTP
+        .get_or_init(|| {
+            Client::builder()
+                .user_agent("Nicord/0.1.0 (personal use)")
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
 impl DiscordClient {
     /// None when the HTTP client cannot be built (TLS backend or
     /// resolver init failure) — the caller treats the credential as
     /// unusable instead of crashing. The build used to `expect`,
     /// which panicked on the engine thread.
     pub fn new(token: &str) -> Option<Self> {
-        Self::new_with_base_url(token, DISCORD_API)
+        let http = shared_http_client()?;
+        Some(Self {
+            token: token.to_string(),
+            http,
+            base_url: DISCORD_API.trim_end_matches('/').to_string(),
+        })
     }
 
     /// Same as [`DiscordClient::new`], but every request goes to

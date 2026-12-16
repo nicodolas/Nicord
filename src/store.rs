@@ -371,8 +371,10 @@ impl Store {
         // do not support it; correctness never depends on it.
         // Export/import never copy the raw DB file (SQL + JSON),
         // so the -wal/-shm sidecars are safe.
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-            .map_err(|e| format!("không đặt được chế độ WAL: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+        )
+        .map_err(|e| format!("không đặt được chế độ WAL: {e}"))?;
         Self::init_schema(&conn)?;
         Ok(Self {
             db: Mutex::new(conn),
@@ -1261,6 +1263,40 @@ impl Store {
         )
         .unwrap_or(0)
         .max(0) as u32
+    }
+
+    /// Batch version of [`count_sends_today_for_destination`]: returns
+    /// today's sent/edited counts for every non-empty `destination_id`
+    /// in a single indexed `GROUP BY` query, avoiding N+1 queries on
+    /// the Dashboard and timeline refresh.
+    pub fn count_sends_today_by_destination(&self) -> HashMap<String, u32> {
+        let (start, end) = utc_today_bounds();
+        let conn = match self.db.lock() {
+            Ok(c) => c,
+            Err(_) => return HashMap::new(),
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT destination_id, COUNT(*) FROM send_logs
+             WHERE status IN ('sent', 'edited')
+               AND destination_id != ''
+               AND created_at >= ?1
+               AND created_at < ?2
+             GROUP BY destination_id",
+        ) {
+            Ok(s) => s,
+            Err(_) => return HashMap::new(),
+        };
+        let rows = match stmt.query_map(params![start, end], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        }) {
+            Ok(r) => r,
+            Err(_) => return HashMap::new(),
+        };
+        let mut out = HashMap::new();
+        for row in rows.flatten() {
+            out.insert(row.0, row.1.max(0) as u32);
+        }
+        out
     }
 
     // ---- Templates (Q6 shared message library) ----
@@ -2901,5 +2937,41 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_sends_today_by_destination_matches_individual_counts() {
+        let store = Store::open_memory().unwrap();
+        let insert = |dest: &str, status: &str| {
+            store
+                .log_send(&SendLogEntry {
+                    scenario_id: "s1".into(),
+                    scenario_name: "S1".into(),
+                    channel_id: "c1".into(),
+                    status: status.into(),
+                    detail: String::new(),
+                    message_id: String::new(),
+                    destination_id: dest.into(),
+                })
+                .unwrap();
+        };
+        insert("d1", "sent");
+        insert("d1", "edited");
+        insert("d1", "failed");
+        insert("d2", "sent");
+        insert("", "sent");
+
+        let grouped = store.count_sends_today_by_destination();
+        assert_eq!(grouped.get("d1").copied(), Some(2));
+        assert_eq!(grouped.get("d2").copied(), Some(1));
+        assert!(!grouped.contains_key(""));
+        assert_eq!(
+            grouped.get("d1").copied().unwrap_or(0),
+            store.count_sends_today_for_destination("d1")
+        );
+        assert_eq!(
+            grouped.get("d2").copied().unwrap_or(0),
+            store.count_sends_today_for_destination("d2")
+        );
     }
 }
