@@ -53,8 +53,15 @@ Webhook mode (same tick, queue, cap, and retry policy; simpler send):
 
 - `main.rs` — eframe window (1100×700 default; remembered
   geometry restored, clamped), tracing init, store open.
-- `app.rs` — egui screens. Onboarding shows the red ToS warning first and
-  requires an explicit accept checkbox before token entry.
+- `app/` — egui screens, split into focused submodules:
+  `mod.rs` (`NicordApp`, `eframe::App`, engine/network wiring, tests),
+  `helpers.rs` (`NextRunCache`, `shared_runtime`, sender resolution),
+  `onboarding.rs` (ToS warning + initial credential entry),
+  `dashboard.rs` (Dashboard, 7-day timeline, week chart, sidebar),
+  `builder.rs` (scenario editor, schedule preview, embeds/polls/commands/API),
+  `destinations.rs` (webhook destination CRUD & testing),
+  `logs.rs` (cached log table, filters, CSV export, message delete),
+  and `settings.rs` (settings, backup/import, maintenance, update dialog).
 - `scenario.rs` — scenario JSON (schemaVersion 1), schedules, node kinds,
   validation, spin-text, message rotation.
 - `scheduler.rs` — `Engine`: per-channel `last_sent`, daily cap, sleep
@@ -79,8 +86,8 @@ Webhook mode (same tick, queue, cap, and retry policy; simpler send):
   engine behaviour lives in `scheduler.rs`.
 - `embed.rs` — Discord rich embed model, limit validation, and
   the Discord payload shape (`to_json`). One embed per scenario.
-- `i18n.rs` — Vietnamese/English strings for the core UI
-  (`Lang`, `t`). Coverage is incremental; see the module doc.
+- `i18n.rs` — Vietnamese-only UI strings (`Lang::Vi`, `t`). Unknown
+  keys return `"???"` so missing keys are visible.
 - `gateway.rs` — Gateway client, used only to obtain a session ID
   for slash commands (user-token mode only).
 - `spintax.rs` — spin-text + message variation (user-token mode only;
@@ -118,15 +125,12 @@ Webhook mode (same tick, queue, cap, and retry policy; simpler send):
   Dashboard timeline; `simulate_scenario` powers the Builder
   schedule preview. No I/O, no mutation.
 - `store.rs` — SQLite tables `scenarios` / `send_logs` / `destinations`
-  / `templates` / `meta`; JSON `AppConfig` (incl. `SendMode`,
-  encrypted webhook URL, webhook display metadata). `send_logs`
-  carries `message_id` / `destination_id` (Q13) with a guarded
-  `ALTER TABLE` migration for older databases. The file database
-  runs in WAL mode with `synchronous=FULL`, and `send_logs` has
-  three indexes (Batch P) so the Dashboard's per-frame counts seek
-  instead of scanning. `AppConfig::default()` is manual and must
-  match the serde field defaults (guarded by a test — a derived
-  Default silently zeroed the caps).
+  / `templates` / `meta` / `send_intents`; JSON `AppConfig`. The file
+  database runs in WAL mode with `synchronous=FULL` and
+  `temp_store=MEMORY`, and `send_logs` has three indexes so counts
+  and `count_sends_today_by_destination` (`GROUP BY`) seek instead of
+  scanning. `try_*` helpers return `Result` so UI caches preserve
+  prior values on transient DB errors.
 
 ## License keys — removed in v0.1.0
 
@@ -188,19 +192,16 @@ These reduce risk only. They do not make self-botting compliant.
   enabled in Settings. Autostart is real on both Windows (Run key)
   and Linux (XDG desktop entry) — see `src/autostart.rs`. On Linux
   there is no tray icon, so the window must stay open.
-- **Branches: `main` is development, `product` is the release
-  branch.** All fix PRs and debugging land on `main`. `product`
-  only moves when a release is cut: merge `main` into `product`,
-  then push a tag `vX.Y.Z` on `product`. The tag runs
-  `.github/workflows/release.yml`, which builds the Windows zip
-  and publishes it with a `SHA256SUMS.txt` checksum file and a
-  `SHA256SUMS.txt.sig` Ed25519 signature (the in-app updater
-  verifies the signature, then the zip hash, before installing).
-  No release has been cut yet — the workflow itself is
-  unverified until a real tag is pushed (an explicit decision).
-  CI (`.github/workflows/ci.yml`) runs the full check sequence on
-  Linux, Windows, and macOS, so cfg-gated platform code is always
-  compiled in automation.
+- **Releases: main-only, tag-driven (`vX.Y.Z`).** Per
+  `.github/workflows/release.yml`, there is no separate release branch:
+  releases are cut by bumping `Cargo.toml` on `main` and pushing a
+  `vX.Y.Z` tag. The tag runs `.github/workflows/release.yml`, which
+  builds the Windows zip and publishes it with `SHA256SUMS.txt` and
+  `SHA256SUMS.txt.sig` (Ed25519). No release has been cut yet — the
+  workflow itself is unverified until a real tag is pushed.
+  CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`, and
+  `cargo check --release` on Linux, Windows, and macOS.
 - Release packaging: Windows installer (MSI via `cargo-packager` or WiX)
   is not yet set up.
 - Export/import of scenarios (JSON file) and log filter/export (CSV)

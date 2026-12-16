@@ -371,8 +371,10 @@ impl Store {
         // do not support it; correctness never depends on it.
         // Export/import never copy the raw DB file (SQL + JSON),
         // so the -wal/-shm sidecars are safe.
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-            .map_err(|e| format!("không đặt được chế độ WAL: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+        )
+        .map_err(|e| format!("không đặt được chế độ WAL: {e}"))?;
         Self::init_schema(&conn)?;
         Ok(Self {
             db: Mutex::new(conn),
@@ -666,18 +668,20 @@ impl Store {
     /// The bucket is the UTC date, never the local date: the cap resets at
     /// 00:00 UTC, so changing the machine timezone cannot grant extras.
     pub fn count_sends_today(&self) -> u32 {
+        self.try_count_sends_today().unwrap_or(0)
+    }
+
+    pub fn try_count_sends_today(&self) -> Result<u32, String> {
         let (start, end) = utc_today_bounds();
-        let conn = match self.db.lock() {
-            Ok(c) => c,
-            Err(_) => return 0,
-        };
-        conn.query_row(
-            "SELECT COUNT(*) FROM send_logs WHERE status IN ('sent', 'edited') AND created_at >= ?1 AND created_at < ?2",
-            params![start, end],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u32
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM send_logs WHERE status IN ('sent', 'edited') AND created_at >= ?1 AND created_at < ?2",
+                params![start, end],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u32)
     }
 
     pub fn save_scenario(&self, scenario: &Scenario) -> Result<(), String> {
@@ -1263,6 +1267,36 @@ impl Store {
         .max(0) as u32
     }
 
+    /// Batch version of [`count_sends_today_for_destination`]: returns
+    /// today's sent/edited counts for every non-empty `destination_id`
+    /// in a single indexed `GROUP BY` query, avoiding N+1 queries on
+    /// the Dashboard and timeline refresh.
+    pub fn count_sends_today_by_destination(&self) -> Result<HashMap<String, u32>, String> {
+        let (start, end) = utc_today_bounds();
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT destination_id, COUNT(*) FROM send_logs
+                 WHERE status IN ('sent', 'edited')
+                   AND destination_id != ''
+                   AND created_at >= ?1
+                   AND created_at < ?2
+                 GROUP BY destination_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![start, end], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, count) = row.map_err(|e| e.to_string())?;
+            out.insert(id, count.max(0) as u32);
+        }
+        Ok(out)
+    }
+
     // ---- Templates (Q6 shared message library) ----
 
     /// A reusable message template: a name + content (≤2000 chars).
@@ -1403,14 +1437,17 @@ impl Store {
     /// Timestamp (RFC 3339 UTC) of the most recent successful send,
     /// or None when nothing was ever sent.
     pub fn last_send_time(&self) -> Option<String> {
-        let conn = self.db.lock().ok()?;
+        self.try_last_send_time().ok().flatten()
+    }
+
+    pub fn try_last_send_time(&self) -> Result<Option<String>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT MAX(created_at) FROM send_logs WHERE status = 'sent'",
             [],
             |row| row.get::<_, Option<String>>(0),
         )
-        .ok()
-        .flatten()
+        .map_err(|e| e.to_string())
     }
 
     /// (date `YYYY-MM-DD`, sent, failed) per day for the last
@@ -1522,18 +1559,20 @@ impl Store {
     /// Dashboard does not mix a persisted sent count with a
     /// session-only failed count.
     pub fn count_status_today(&self, status: &str) -> u32 {
+        self.try_count_status_today(status).unwrap_or(0)
+    }
+
+    pub fn try_count_status_today(&self, status: &str) -> Result<u32, String> {
         let (start, end) = utc_today_bounds();
-        let conn = match self.db.lock() {
-            Ok(c) => c,
-            Err(_) => return 0,
-        };
-        conn.query_row(
-            "SELECT COUNT(*) FROM send_logs WHERE status = ?1 AND created_at >= ?2 AND created_at < ?3",
-            params![status, start, end],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u32
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM send_logs WHERE status = ?1 AND created_at >= ?2 AND created_at < ?3",
+                params![status, start, end],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u32)
     }
 }
 
@@ -2901,5 +2940,71 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_sends_today_by_destination_matches_individual_counts() {
+        let store = Store::open_memory().unwrap();
+        let insert = |dest: &str, status: &str| {
+            store
+                .log_send(&SendLogEntry {
+                    scenario_id: "s1".into(),
+                    scenario_name: "S1".into(),
+                    channel_id: "c1".into(),
+                    status: status.into(),
+                    detail: String::new(),
+                    message_id: String::new(),
+                    destination_id: dest.into(),
+                })
+                .unwrap();
+        };
+        insert("d1", "sent");
+        insert("d1", "edited");
+        insert("d1", "failed");
+        insert("d2", "sent");
+        insert("", "sent");
+
+        // Yesterday-stamped `sent` row for `d1` must not count today.
+        let yesterday = (chrono::Utc::now().date_naive() - chrono::Duration::days(1))
+            .format("%Y-%m-%dT12:00:00+00:00")
+            .to_string();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO send_logs (scenario_id, scenario_name, channel_id, status, detail, message_id, destination_id, created_at)
+                 VALUES ('s1', 'S1', 'c1', 'sent', '', '', 'd1', ?1)",
+                params![yesterday],
+            )
+            .unwrap();
+
+        let grouped = store.count_sends_today_by_destination().unwrap();
+        assert_eq!(grouped.get("d1").copied(), Some(2));
+        assert_eq!(grouped.get("d2").copied(), Some(1));
+        assert!(!grouped.contains_key(""));
+        assert_eq!(
+            grouped.get("d1").copied().unwrap_or(0),
+            store.count_sends_today_for_destination("d1")
+        );
+        assert_eq!(
+            grouped.get("d2").copied().unwrap_or(0),
+            store.count_sends_today_for_destination("d2")
+        );
+    }
+
+    #[test]
+    fn try_dashboard_queries_return_err_when_table_missing() {
+        let store = Store::open_memory().unwrap();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE send_logs", [])
+            .unwrap();
+        assert!(store.try_count_sends_today().is_err());
+        assert!(store.try_count_status_today("failed").is_err());
+        assert!(store.try_last_send_time().is_err());
+        assert!(store.count_sends_today_by_destination().is_err());
     }
 }

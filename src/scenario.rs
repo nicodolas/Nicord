@@ -345,26 +345,26 @@ fn cron_field_is_all(arr: &[bool]) -> bool {
     arr.iter().all(|b| *b)
 }
 
-pub fn cron_matches(fields: &CronFields, dt: DateTime<chrono_tz::Tz>) -> bool {
-    if !fields.minute[dt.minute() as usize] {
-        return false;
-    }
-    if !fields.hour[dt.hour() as usize] {
-        return false;
-    }
-    if !fields.month[dt.month() as usize] {
+pub fn cron_day_matches(fields: &CronFields, date: NaiveDate) -> bool {
+    if !fields.month[date.month() as usize] {
         return false;
     }
     let dom_restricted = !cron_field_is_all(&fields.dom[1..]);
     let dow_restricted = !cron_field_is_all(&fields.dow);
-    let dom_ok = fields.dom[dt.day() as usize];
-    let dow_ok = fields.dow[dt.weekday().num_days_from_sunday() as usize];
+    let dom_ok = fields.dom[date.day() as usize];
+    let dow_ok = fields.dow[date.weekday().num_days_from_sunday() as usize];
     match (dom_restricted, dow_restricted) {
         (true, true) => dom_ok || dow_ok,
         (true, false) => dom_ok,
         (false, true) => dow_ok,
         (false, false) => true,
     }
+}
+
+pub fn cron_matches(fields: &CronFields, dt: DateTime<chrono_tz::Tz>) -> bool {
+    fields.minute[dt.minute() as usize]
+        && fields.hour[dt.hour() as usize]
+        && cron_day_matches(fields, dt.date_naive())
 }
 
 /// Resolve a wall-clock time in a timezone under Nicord's single
@@ -398,8 +398,8 @@ pub(crate) fn resolve_wall_time(
 
 /// True when `dt` is the second occurrence of an ambiguous
 /// wall-clock time (L4 policy: fire at the first only). Used by
-/// the cron backward walk in `due_time`, which visits absolute
-/// instants and would otherwise match both occurrences.
+/// both the `due_time` backward walk and `cron_next_after` so
+/// neither fires nor displays a repeated ambiguous occurrence.
 fn is_second_occurrence(dt: DateTime<chrono_tz::Tz>, tz: chrono_tz::Tz) -> bool {
     matches!(
         dt.naive_local().and_local_timezone(tz),
@@ -408,25 +408,52 @@ fn is_second_occurrence(dt: DateTime<chrono_tz::Tz>, tz: chrono_tz::Tz) -> bool 
 }
 
 /// First cron match strictly after `from` (scans at most ~366 days).
-/// The forward scan implements the L4 DST policy naturally: it
-/// reaches the first occurrence of an ambiguous wall time first,
-/// and a nonexistent wall time is never an instant, so it never
-/// matches.
+/// Enforces the L4 DST policy explicitly via `is_second_occurrence`:
+/// ambiguous wall-clock times resolve to their first occurrence only
+/// (if `from` is already past the first occurrence, the second is
+/// skipped), and nonexistent wall times never match.
 pub fn cron_next_after(
     fields: &CronFields,
     from: DateTime<chrono_tz::Tz>,
 ) -> Option<DateTime<chrono_tz::Tz>> {
+    let tz = from.timezone();
     let mut cand = from
         .with_second(0)
         .unwrap_or(from)
         .with_nanosecond(0)
         .unwrap_or(from)
         + chrono::Duration::minutes(1);
-    for _ in 0..(366 * 24 * 60) {
-        if cron_matches(fields, cand) {
-            return Some(cand);
+    let limit = cand + chrono::Duration::days(366);
+    while cand < limit {
+        if !cron_day_matches(fields, cand.date_naive()) {
+            let next_date = cand.date_naive() + chrono::Duration::days(1);
+            if let Some(next_midnight) = next_date
+                .and_hms_opt(0, 0, 0)
+                .and_then(|ndt| ndt.and_local_timezone(tz).earliest())
+            {
+                if next_midnight > cand {
+                    cand = next_midnight;
+                    continue;
+                }
+            }
+            cand += chrono::Duration::minutes(1);
+            continue;
         }
-        cand += chrono::Duration::minutes(1);
+        if !fields.hour[cand.hour() as usize] {
+            let step = 60 - cand.minute() as i64;
+            let jumped = cand + chrono::Duration::minutes(step);
+            if jumped.hour() == (cand.hour() + 1) % 24 {
+                cand = jumped;
+                continue;
+            }
+            cand += chrono::Duration::minutes(1);
+            continue;
+        }
+        if !fields.minute[cand.minute() as usize] || is_second_occurrence(cand, tz) {
+            cand += chrono::Duration::minutes(1);
+            continue;
+        }
+        return Some(cand);
     }
     None
 }
@@ -493,20 +520,37 @@ pub fn due_time(
                 .with_nanosecond(0)
                 .unwrap_or(now_tz);
             let floor = anchor_tz.max(now_tz - chrono::Duration::days(7));
-            for _ in 0..(7 * 24 * 60 + 1) {
-                if cand <= floor {
-                    return None;
-                }
-                if cand > anchor_tz && cron_matches(&fields, cand) {
-                    // L4 DST policy: skip the second occurrence
-                    // of an ambiguous wall time — it fires once,
-                    // at the first. Without this, the walk fires
-                    // at the first occurrence, then fires again
-                    // when it reaches the second (a different
-                    // instant, so the anchor cannot suppress it).
-                    if !is_second_occurrence(cand, tz) {
-                        return Some(cand.with_timezone(&Local));
+            while cand > floor {
+                if !cron_day_matches(&fields, cand.date_naive()) {
+                    if let Some(prev_date) = cand.date_naive().pred_opt() {
+                        if let Some(prev_end) = prev_date
+                            .and_hms_opt(23, 59, 0)
+                            .and_then(|ndt| ndt.and_local_timezone(tz).latest())
+                        {
+                            if prev_end < cand {
+                                cand = prev_end;
+                                continue;
+                            }
+                        }
                     }
+                    cand -= chrono::Duration::minutes(1);
+                    continue;
+                }
+                if !fields.hour[cand.hour() as usize] {
+                    let step = cand.minute() as i64 + 1;
+                    let jumped = cand - chrono::Duration::minutes(step);
+                    if jumped.hour() == (cand.hour() + 23) % 24 {
+                        cand = jumped;
+                        continue;
+                    }
+                    cand -= chrono::Duration::minutes(1);
+                    continue;
+                }
+                if cand > anchor_tz
+                    && fields.minute[cand.minute() as usize]
+                    && !is_second_occurrence(cand, tz)
+                {
+                    return Some(cand.with_timezone(&Local));
                 }
                 cand -= chrono::Duration::minutes(1);
             }
@@ -3732,5 +3776,73 @@ mod tests {
         let s: Scenario = serde_json::from_str(json).unwrap();
         assert_eq!(s.channel_id, "123");
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn fast_cron_matches_bruteforce_across_sparse_and_dst() {
+        // Independent reference matcher (does not call `cron_matches` or
+        // `cron_day_matches`) so a bug in the production matcher cannot
+        // mask itself in the comparison.
+        let reference_next = |fields: &CronFields, from: DateTime<chrono_tz::Tz>| {
+            let tz = from.timezone();
+            let dom_restricted = fields.dom[1..].iter().any(|b| !*b);
+            let dow_restricted = fields.dow.iter().any(|b| !*b);
+            let mut c = from.with_second(0).unwrap().with_nanosecond(0).unwrap()
+                + chrono::Duration::minutes(1);
+            for _ in 0..(366 * 24 * 60) {
+                let dom_ok = fields.dom[c.day() as usize];
+                let dow_ok = fields.dow[c.weekday().num_days_from_sunday() as usize];
+                let day_ok = match (dom_restricted, dow_restricted) {
+                    (true, true) => dom_ok || dow_ok,
+                    (true, false) => dom_ok,
+                    (false, true) => dow_ok,
+                    (false, false) => true,
+                };
+                if fields.minute[c.minute() as usize]
+                    && fields.hour[c.hour() as usize]
+                    && fields.month[c.month() as usize]
+                    && day_ok
+                    && !is_second_occurrence(c, tz)
+                {
+                    return Some(c);
+                }
+                c += chrono::Duration::minutes(1);
+            }
+            None
+        };
+
+        let ny: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        let sao: chrono_tz::Tz = "America/Sao_Paulo".parse().unwrap();
+        let cases = [
+            ("0 9 1 1 *", ny, (2026, 6, 15, 12, 0)),
+            ("30 2 * * *", ny, (2026, 3, 7, 23, 0)), // spring forward
+            ("30 1 * * *", ny, (2026, 11, 1, 0, 30)), // fall back (first occurrence)
+            ("15 0 * * *", sao, (2018, 11, 3, 23, 0)), // midnight DST gap
+            ("45 14 29 2 *", ny, (2027, 3, 1, 0, 0)), // leap day (2028-02-29 within 366d)
+            ("0 8 15 * 1", ny, (2026, 5, 1, 0, 0)),  // DOM + DOW OR semantics
+        ];
+        for (expr, tz, (y, m, d, hh, mm)) in cases {
+            let fields = parse_cron(expr).unwrap();
+            let from = tz.with_ymd_and_hms(y, m, d, hh, mm, 0).earliest().unwrap();
+            assert_eq!(
+                cron_next_after(&fields, from),
+                reference_next(&fields, from),
+                "mismatch for {expr} in {tz}"
+            );
+        }
+
+        // After the first 01:30 EDT during New York fall-back, the second
+        // 01:30 EST occurrence must be skipped (matching `due_time` L4 policy),
+        // advancing to the next day's 01:30 EST.
+        let fields = parse_cron("30 1 * * *").unwrap();
+        let after_first = ny
+            .with_ymd_and_hms(2026, 11, 1, 1, 45, 0)
+            .earliest()
+            .unwrap();
+        let expected_next_day = ny.with_ymd_and_hms(2026, 11, 2, 1, 30, 0).single().unwrap();
+        assert_eq!(
+            cron_next_after(&fields, after_first),
+            Some(expected_next_day)
+        );
     }
 }
