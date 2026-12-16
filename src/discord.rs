@@ -303,18 +303,19 @@ impl std::fmt::Debug for DiscordClient {
     }
 }
 
-static SHARED_DISCORD_HTTP: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+static SHARED_DISCORD_HTTP: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
 
 pub(crate) fn shared_http_client() -> Option<Client> {
-    SHARED_DISCORD_HTTP
-        .get_or_init(|| {
-            Client::builder()
-                .user_agent("Nicord/0.1.0 (personal use)")
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .ok()
-        })
-        .clone()
+    if let Some(client) = SHARED_DISCORD_HTTP.get() {
+        return Some(client.clone());
+    }
+    let client = Client::builder()
+        .user_agent("Nicord/0.1.0 (personal use)")
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .ok()?;
+    let _ = SHARED_DISCORD_HTTP.set(client.clone());
+    Some(client)
 }
 
 impl DiscordClient {

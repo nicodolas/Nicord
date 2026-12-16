@@ -449,7 +449,7 @@ pub fn cron_next_after(
             cand += chrono::Duration::minutes(1);
             continue;
         }
-        if !fields.minute[cand.minute() as usize] {
+        if !fields.minute[cand.minute() as usize] || is_second_occurrence(cand, tz) {
             cand += chrono::Duration::minutes(1);
             continue;
         }
@@ -3780,11 +3780,30 @@ mod tests {
 
     #[test]
     fn fast_cron_matches_bruteforce_across_sparse_and_dst() {
+        // Independent reference matcher (does not call `cron_matches` or
+        // `cron_day_matches`) so a bug in the production matcher cannot
+        // mask itself in the comparison.
         let reference_next = |fields: &CronFields, from: DateTime<chrono_tz::Tz>| {
+            let tz = from.timezone();
+            let dom_restricted = fields.dom[1..].iter().any(|b| !*b);
+            let dow_restricted = fields.dow.iter().any(|b| !*b);
             let mut c = from.with_second(0).unwrap().with_nanosecond(0).unwrap()
                 + chrono::Duration::minutes(1);
             for _ in 0..(366 * 24 * 60) {
-                if cron_matches(fields, c) {
+                let dom_ok = fields.dom[c.day() as usize];
+                let dow_ok = fields.dow[c.weekday().num_days_from_sunday() as usize];
+                let day_ok = match (dom_restricted, dow_restricted) {
+                    (true, true) => dom_ok || dow_ok,
+                    (true, false) => dom_ok,
+                    (false, true) => dow_ok,
+                    (false, false) => true,
+                };
+                if fields.minute[c.minute() as usize]
+                    && fields.hour[c.hour() as usize]
+                    && fields.month[c.month() as usize]
+                    && day_ok
+                    && !is_second_occurrence(c, tz)
+                {
                     return Some(c);
                 }
                 c += chrono::Duration::minutes(1);
@@ -3797,7 +3816,7 @@ mod tests {
         let cases = [
             ("0 9 1 1 *", ny, (2026, 6, 15, 12, 0)),
             ("30 2 * * *", ny, (2026, 3, 7, 23, 0)), // spring forward
-            ("30 1 * * *", ny, (2026, 11, 1, 0, 30)), // fall back
+            ("30 1 * * *", ny, (2026, 11, 1, 0, 30)), // fall back (first occurrence)
             ("15 0 * * *", sao, (2018, 11, 3, 23, 0)), // midnight DST gap
             ("45 14 29 2 *", ny, (2024, 3, 1, 0, 0)), // leap day
             ("0 8 15 * 1", ny, (2026, 5, 1, 0, 0)),  // DOM + DOW OR semantics
@@ -3811,5 +3830,19 @@ mod tests {
                 "mismatch for {expr} in {tz}"
             );
         }
+
+        // After the first 01:30 EDT during New York fall-back, the second
+        // 01:30 EST occurrence must be skipped (matching `due_time` L4 policy),
+        // advancing to the next day's 01:30 EST.
+        let fields = parse_cron("30 1 * * *").unwrap();
+        let after_first = ny
+            .with_ymd_and_hms(2026, 11, 1, 1, 45, 0)
+            .earliest()
+            .unwrap();
+        let expected_next_day = ny.with_ymd_and_hms(2026, 11, 2, 1, 30, 0).single().unwrap();
+        assert_eq!(
+            cron_next_after(&fields, after_first),
+            Some(expected_next_day)
+        );
     }
 }

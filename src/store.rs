@@ -1269,34 +1269,30 @@ impl Store {
     /// today's sent/edited counts for every non-empty `destination_id`
     /// in a single indexed `GROUP BY` query, avoiding N+1 queries on
     /// the Dashboard and timeline refresh.
-    pub fn count_sends_today_by_destination(&self) -> HashMap<String, u32> {
+    pub fn count_sends_today_by_destination(&self) -> Result<HashMap<String, u32>, String> {
         let (start, end) = utc_today_bounds();
-        let conn = match self.db.lock() {
-            Ok(c) => c,
-            Err(_) => return HashMap::new(),
-        };
-        let mut stmt = match conn.prepare(
-            "SELECT destination_id, COUNT(*) FROM send_logs
-             WHERE status IN ('sent', 'edited')
-               AND destination_id != ''
-               AND created_at >= ?1
-               AND created_at < ?2
-             GROUP BY destination_id",
-        ) {
-            Ok(s) => s,
-            Err(_) => return HashMap::new(),
-        };
-        let rows = match stmt.query_map(params![start, end], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        }) {
-            Ok(r) => r,
-            Err(_) => return HashMap::new(),
-        };
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT destination_id, COUNT(*) FROM send_logs
+                 WHERE status IN ('sent', 'edited')
+                   AND destination_id != ''
+                   AND created_at >= ?1
+                   AND created_at < ?2
+                 GROUP BY destination_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![start, end], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
         let mut out = HashMap::new();
-        for row in rows.flatten() {
-            out.insert(row.0, row.1.max(0) as u32);
+        for row in rows {
+            let (id, count) = row.map_err(|e| e.to_string())?;
+            out.insert(id, count.max(0) as u32);
         }
-        out
+        Ok(out)
     }
 
     // ---- Templates (Q6 shared message library) ----
@@ -2961,7 +2957,22 @@ mod tests {
         insert("d2", "sent");
         insert("", "sent");
 
-        let grouped = store.count_sends_today_by_destination();
+        // Yesterday-stamped `sent` row for `d1` must not count today.
+        let yesterday = (chrono::Utc::now().date_naive() - chrono::Duration::days(1))
+            .format("%Y-%m-%dT12:00:00+00:00")
+            .to_string();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO send_logs (scenario_id, scenario_name, channel_id, status, detail, message_id, destination_id, created_at)
+                 VALUES ('s1', 'S1', 'c1', 'sent', '', '', 'd1', ?1)",
+                params![yesterday],
+            )
+            .unwrap();
+
+        let grouped = store.count_sends_today_by_destination().unwrap();
         assert_eq!(grouped.get("d1").copied(), Some(2));
         assert_eq!(grouped.get("d2").copied(), Some(1));
         assert!(!grouped.contains_key(""));

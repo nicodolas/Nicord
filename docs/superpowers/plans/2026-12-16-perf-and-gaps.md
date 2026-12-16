@@ -4,7 +4,7 @@
 
 **Goal:** Eliminate per-frame SQLite/JSON bottlenecks in the UI, speed up sparse cron scheduling by ~1000x, share HTTP connection pools across Discord/Webhook clients, and document remaining product/architecture gaps in an audit report.
 
-**Architecture:** Keep all existing data models, DST semantics (L4), and security invariants intact. Cache read-heavy UI queries in `NicordApp` with 5s TTL + explicit invalidation on writes, replace N+1 destination send-count queries with a single `GROUP BY` query in `Store`, optimize `cron_next_after` and `due_time` in `scenario.rs` to skip non-matching days/hours instead of stepping minute-by-minute, and share `OnceLock<reqwest::Client>` instances in `discord.rs` and `webhook.rs`.
+**Architecture:** Keep all existing data models, DST semantics (L4), and security invariants intact. Cache read-heavy UI queries in `NicordApp` with 5s TTL + explicit invalidation on writes, replace N+1 destination send-count queries with a single `GROUP BY` query in `Store`, optimize `cron_next_after` and `due_time` in `scenario.rs` to skip non-matching days/hours instead of stepping minute-by-minute, and share `OnceLock<Client>` instances in `discord.rs` and `webhook.rs`.
 
 **Tech Stack:** Rust 2021, eframe/egui 0.31, tokio, reqwest 0.12 (rustls), rusqlite 0.32 (WAL), chrono/chrono-tz.
 

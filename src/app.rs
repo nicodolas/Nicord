@@ -150,6 +150,7 @@ pub struct NicordApp {
     pub logs_cache: Result<Vec<crate::store::LogRow>, String>,
     pub logs_cache_key: (String, String, String, String),
     pub logs_cache_updated: std::time::Instant,
+    pub logs_dirty: Arc<std::sync::atomic::AtomicBool>,
     /// Display-only cache of next-run times (see `NextRunCache`).
     /// Session-only: recomputed from the schedules, never saved.
     pub next_run_cache: NextRunCache,
@@ -761,6 +762,7 @@ impl NicordApp {
             logs_cache: Ok(Vec::new()),
             logs_cache_key: (String::new(), String::new(), String::new(), String::new()),
             logs_cache_updated: std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            logs_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             next_run_cache: NextRunCache::default(),
             timeline_cache: Vec::new(),
             // Ancient: the first Dashboard frame computes it.
@@ -2098,15 +2100,29 @@ impl eframe::App for NicordApp {
         }
         // Mirror sound settings for engine threads (cheap, idempotent).
         crate::notify::sync_settings(self.config.sound_enabled, self.config.sound_on_success);
+        if self
+            .logs_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.invalidate_logs_cache();
+        }
         // Dashboard persisted stats, refreshed at most every 5 s:
         // avoids running multiple SQLite scans/aggregations per frame
-        // at 60 fps while keeping the Dashboard fresh.
+        // at 60 fps while keeping the Dashboard fresh. Preserve prior
+        // cached values on transient DB errors rather than clobbering
+        // the UI with zeroes.
         if self.sent_today_updated.elapsed() >= std::time::Duration::from_secs(5) {
             self.sent_today = self.store.count_sends_today();
             self.failed_today = self.store.count_status_today("failed");
-            self.last_send_time_cache = self.store.last_send_time();
-            self.sent_by_dest_cache = self.store.count_sends_today_by_destination();
-            self.week_counts_cache = self.store.counts_by_day(7).unwrap_or_default();
+            if let Some(last) = self.store.last_send_time() {
+                self.last_send_time_cache = Some(last);
+            }
+            if let Ok(by_dest) = self.store.count_sends_today_by_destination() {
+                self.sent_by_dest_cache = by_dest;
+            }
+            if let Ok(counts) = self.store.counts_by_day(7) {
+                self.week_counts_cache = counts;
+            }
             self.sent_today_updated = std::time::Instant::now();
         }
         // Scheduled automatic backups (Group 3): the due check
@@ -2331,10 +2347,13 @@ impl NicordApp {
     }
 
     /// Cached destinations list (5 s TTL, invalidated on writes).
+    /// Retains the previous cached list on transient DB errors.
     fn cached_destinations(&mut self) -> Vec<Destination> {
         if self.destinations_updated.elapsed() >= std::time::Duration::from_secs(5) {
-            self.destinations_cache = self.store.load_destinations().unwrap_or_default();
-            self.destinations_updated = std::time::Instant::now();
+            if let Ok(dests) = self.store.load_destinations() {
+                self.destinations_cache = dests;
+                self.destinations_updated = std::time::Instant::now();
+            }
         }
         self.destinations_cache.clone()
     }
@@ -2365,7 +2384,7 @@ impl NicordApp {
             .map(|l| l.to_vec())
             .unwrap_or_default();
         let destinations = self.cached_destinations();
-        let sent_by_dest = self.store.count_sends_today_by_destination();
+        let sent_by_dest = self.sent_by_dest_cache.clone();
         let is_webhook = self.config.send_mode == SendMode::Webhook;
         let global_cap = self.config.global_daily_cap;
         self.timeline_cache = crate::timeline::upcoming_runs(
@@ -7440,6 +7459,7 @@ impl NicordApp {
                     }
                 }
                 if ui.button("Làm mới").clicked() {
+                    self.invalidate_logs_cache();
                     ctx_request_repaint(ui);
                 }
             });
@@ -7451,6 +7471,12 @@ impl NicordApp {
             self.log_scenario_filter.clone(),
             self.log_channel_filter.clone(),
         );
+        if self
+            .logs_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.invalidate_logs_cache();
+        }
         if self.logs_cache_key != cache_key
             || self.logs_cache_updated.elapsed() >= std::time::Duration::from_secs(5)
         {
@@ -7469,11 +7495,21 @@ impl NicordApp {
             } else {
                 Some(cache_key.3.as_str())
             };
-            self.logs_cache =
+            let res =
                 self.store
                     .query_logs(100, &cache_key.0, log_status, log_scenario, log_channel);
-            self.logs_cache_key = cache_key;
-            self.logs_cache_updated = std::time::Instant::now();
+            match res {
+                Ok(rows) => {
+                    self.logs_cache = Ok(rows);
+                    self.logs_cache_key = cache_key;
+                    self.logs_cache_updated = std::time::Instant::now();
+                }
+                Err(e) => {
+                    // Surface the error without caching it for 5 s so a
+                    // transient DB lock recovers on the next frame.
+                    self.logs_cache = Err(e);
+                }
+            }
         }
         match self.logs_cache.clone() {
             Ok(rows) => {
@@ -7636,6 +7672,7 @@ impl NicordApp {
     fn delete_log_message(&mut self, row: crate::store::LogRow) {
         let store = self.store.clone();
         let status = self.status.clone();
+        let logs_dirty = self.logs_dirty.clone();
         std::thread::spawn(move || {
             let fail = |msg: String| {
                 if let Ok(mut s) = status.lock() {
@@ -7687,6 +7724,8 @@ impl NicordApp {
                     // audit row hides history, so it is logged loudly
                     // instead of swallowed (B3-D01).
                     tracing::error!("could not write delete audit log: {e}");
+                } else {
+                    logs_dirty.store(true, std::sync::atomic::Ordering::Release);
                 }
             };
             match result {
@@ -8094,6 +8133,8 @@ impl NicordApp {
                     self.load_warnings.extend(dest_warnings);
                     self.refresh_health();
                 }
+                self.invalidate_destinations_cache();
+                self.invalidate_logs_cache();
                 self.engine
                     .set_global_daily_cap(self.config.global_daily_cap);
                 self.engine
@@ -8154,6 +8195,7 @@ impl NicordApp {
                     match save_config(&self.config) {
                         Ok(()) => {
                             if self.upsert_destination_from_legacy() {
+                                self.invalidate_destinations_cache();
                                 self.webhook_url_input.clear();
                                 self.set_status("Đã lưu webhook (mã hóa, chỉ trên máy này).");
                                 true

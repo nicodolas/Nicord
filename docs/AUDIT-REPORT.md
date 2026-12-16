@@ -17,7 +17,7 @@ Date: 2026-12-16
 
 ### 1.2 O(N) Minute-by-Minute Cron Scanning in `src/scenario.rs`
 - **Issue**:
-  - `cron_next_after` walked minute-by-minute up to `366 * 24 * 60 = 527,040` iterations (~38 ms per sparse cron).
+  - `cron_next_after` walked minute-by-minute up to `366 * 24 * 60 = 527,040` iterations (noted in `src/app.rs` as ~38 ms per sparse cron step).
   - `due_time` for `Schedule::Cron` walked backwards minute-by-minute up to `7 * 24 * 60 = 10,080` iterations on every 1-second engine tick when `last_run_at` was old or `None`.
 - **Fix**:
   - Extracted `cron_day_matches(fields, date)` and updated both `cron_next_after` and `due_time` to skip non-matching days and non-matching hours directly, while falling back to 1-minute steps across rare DST transition boundaries to preserve exact L4 DST semantics.
@@ -26,7 +26,7 @@ Date: 2026-12-16
 ### 1.3 Per-Send `reqwest::Client` Reconstruction in `src/discord.rs` & `src/webhook.rs`
 - **Issue**: `DiscordClient::new` and `WebhookClient::new` constructed a brand-new `reqwest::Client` (reloading `rustls` root certificates and creating a new connection pool) on every due scenario tick and UI test action.
 - **Fix**:
-  - Added a process-wide `OnceLock<Option<Client>>` (`shared_http_client`) shared by production `DiscordClient::new` and `WebhookClient::new` to reuse TLS sessions, DNS cache, and HTTP/2 connection pools, while keeping test constructors (`new_with_base_url`, `new_for_test`) isolated per test runtime.
+  - Added a process-wide `OnceLock<Client>` (`shared_http_client`, never caching failed builds) shared by production `DiscordClient::new` and `WebhookClient::new` to reuse TLS sessions, DNS cache, and HTTP/2 connection pools, while keeping test constructors (`new_with_base_url`, `new_for_test`) isolated per test runtime.
 
 ### 1.4 Pre-existing Clippy Warnings Fixed (`src/updater.rs`)
 - Fixed 3 `clippy::nonminimal_bool` errors in `src/updater.rs` tests (`!(a > b)` → `a <= b`) so `cargo clippy --all-targets -- -D warnings` passes cleanly.
