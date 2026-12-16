@@ -398,8 +398,8 @@ pub(crate) fn resolve_wall_time(
 
 /// True when `dt` is the second occurrence of an ambiguous
 /// wall-clock time (L4 policy: fire at the first only). Used by
-/// the cron backward walk in `due_time`, which visits absolute
-/// instants and would otherwise match both occurrences.
+/// both the `due_time` backward walk and `cron_next_after` so
+/// neither fires nor displays a repeated ambiguous occurrence.
 fn is_second_occurrence(dt: DateTime<chrono_tz::Tz>, tz: chrono_tz::Tz) -> bool {
     matches!(
         dt.naive_local().and_local_timezone(tz),
@@ -408,10 +408,10 @@ fn is_second_occurrence(dt: DateTime<chrono_tz::Tz>, tz: chrono_tz::Tz) -> bool 
 }
 
 /// First cron match strictly after `from` (scans at most ~366 days).
-/// The forward scan implements the L4 DST policy naturally: it
-/// reaches the first occurrence of an ambiguous wall time first,
-/// and a nonexistent wall time is never an instant, so it never
-/// matches.
+/// Enforces the L4 DST policy explicitly via `is_second_occurrence`:
+/// ambiguous wall-clock times resolve to their first occurrence only
+/// (if `from` is already past the first occurrence, the second is
+/// skipped), and nonexistent wall times never match.
 pub fn cron_next_after(
     fields: &CronFields,
     from: DateTime<chrono_tz::Tz>,
@@ -3818,7 +3818,7 @@ mod tests {
             ("30 2 * * *", ny, (2026, 3, 7, 23, 0)), // spring forward
             ("30 1 * * *", ny, (2026, 11, 1, 0, 30)), // fall back (first occurrence)
             ("15 0 * * *", sao, (2018, 11, 3, 23, 0)), // midnight DST gap
-            ("45 14 29 2 *", ny, (2024, 3, 1, 0, 0)), // leap day
+            ("45 14 29 2 *", ny, (2027, 3, 1, 0, 0)), // leap day (2028-02-29 within 366d)
             ("0 8 15 * 1", ny, (2026, 5, 1, 0, 0)),  // DOM + DOW OR semantics
         ];
         for (expr, tz, (y, m, d, hh, mm)) in cases {

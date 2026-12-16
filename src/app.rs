@@ -2112,10 +2112,14 @@ impl eframe::App for NicordApp {
         // cached values on transient DB errors rather than clobbering
         // the UI with zeroes.
         if self.sent_today_updated.elapsed() >= std::time::Duration::from_secs(5) {
-            self.sent_today = self.store.count_sends_today();
-            self.failed_today = self.store.count_status_today("failed");
-            if let Some(last) = self.store.last_send_time() {
-                self.last_send_time_cache = Some(last);
+            if let Ok(n) = self.store.try_count_sends_today() {
+                self.sent_today = n;
+            }
+            if let Ok(n) = self.store.try_count_status_today("failed") {
+                self.failed_today = n;
+            }
+            if let Ok(last) = self.store.try_last_send_time() {
+                self.last_send_time_cache = last;
             }
             if let Ok(by_dest) = self.store.count_sends_today_by_destination() {
                 self.sent_by_dest_cache = by_dest;
@@ -2347,13 +2351,14 @@ impl NicordApp {
     }
 
     /// Cached destinations list (5 s TTL, invalidated on writes).
-    /// Retains the previous cached list on transient DB errors.
+    /// Retains the previous cached list on transient DB errors and
+    /// backs off for the TTL instead of retrying every frame.
     fn cached_destinations(&mut self) -> Vec<Destination> {
         if self.destinations_updated.elapsed() >= std::time::Duration::from_secs(5) {
             if let Ok(dests) = self.store.load_destinations() {
                 self.destinations_cache = dests;
-                self.destinations_updated = std::time::Instant::now();
             }
+            self.destinations_updated = std::time::Instant::now();
         }
         self.destinations_cache.clone()
     }
@@ -7505,9 +7510,11 @@ impl NicordApp {
                     self.logs_cache_updated = std::time::Instant::now();
                 }
                 Err(e) => {
-                    // Surface the error without caching it for 5 s so a
-                    // transient DB lock recovers on the next frame.
+                    // Surface the error and back off for the 5 s TTL so a
+                    // persistent DB error does not hammer SQLite every frame.
                     self.logs_cache = Err(e);
+                    self.logs_cache_key = cache_key;
+                    self.logs_cache_updated = std::time::Instant::now();
                 }
             }
         }

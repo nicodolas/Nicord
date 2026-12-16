@@ -314,7 +314,11 @@ pub(crate) fn shared_http_client() -> Option<Client> {
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .ok()?;
-    let _ = SHARED_DISCORD_HTTP.set(client.clone());
+    if SHARED_DISCORD_HTTP.set(client.clone()).is_err() {
+        if let Some(existing) = SHARED_DISCORD_HTTP.get() {
+            return Some(existing.clone());
+        }
+    }
     Some(client)
 }
 

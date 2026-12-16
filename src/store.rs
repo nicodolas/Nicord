@@ -668,18 +668,20 @@ impl Store {
     /// The bucket is the UTC date, never the local date: the cap resets at
     /// 00:00 UTC, so changing the machine timezone cannot grant extras.
     pub fn count_sends_today(&self) -> u32 {
+        self.try_count_sends_today().unwrap_or(0)
+    }
+
+    pub fn try_count_sends_today(&self) -> Result<u32, String> {
         let (start, end) = utc_today_bounds();
-        let conn = match self.db.lock() {
-            Ok(c) => c,
-            Err(_) => return 0,
-        };
-        conn.query_row(
-            "SELECT COUNT(*) FROM send_logs WHERE status IN ('sent', 'edited') AND created_at >= ?1 AND created_at < ?2",
-            params![start, end],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u32
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM send_logs WHERE status IN ('sent', 'edited') AND created_at >= ?1 AND created_at < ?2",
+                params![start, end],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u32)
     }
 
     pub fn save_scenario(&self, scenario: &Scenario) -> Result<(), String> {
@@ -1435,14 +1437,17 @@ impl Store {
     /// Timestamp (RFC 3339 UTC) of the most recent successful send,
     /// or None when nothing was ever sent.
     pub fn last_send_time(&self) -> Option<String> {
-        let conn = self.db.lock().ok()?;
+        self.try_last_send_time().ok().flatten()
+    }
+
+    pub fn try_last_send_time(&self) -> Result<Option<String>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT MAX(created_at) FROM send_logs WHERE status = 'sent'",
             [],
             |row| row.get::<_, Option<String>>(0),
         )
-        .ok()
-        .flatten()
+        .map_err(|e| e.to_string())
     }
 
     /// (date `YYYY-MM-DD`, sent, failed) per day for the last
@@ -1554,18 +1559,20 @@ impl Store {
     /// Dashboard does not mix a persisted sent count with a
     /// session-only failed count.
     pub fn count_status_today(&self, status: &str) -> u32 {
+        self.try_count_status_today(status).unwrap_or(0)
+    }
+
+    pub fn try_count_status_today(&self, status: &str) -> Result<u32, String> {
         let (start, end) = utc_today_bounds();
-        let conn = match self.db.lock() {
-            Ok(c) => c,
-            Err(_) => return 0,
-        };
-        conn.query_row(
-            "SELECT COUNT(*) FROM send_logs WHERE status = ?1 AND created_at >= ?2 AND created_at < ?3",
-            params![status, start, end],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u32
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM send_logs WHERE status = ?1 AND created_at >= ?2 AND created_at < ?3",
+                params![status, start, end],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u32)
     }
 }
 
