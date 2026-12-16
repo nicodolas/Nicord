@@ -2992,4 +2992,19 @@ mod tests {
             store.count_sends_today_for_destination("d2")
         );
     }
+
+    #[test]
+    fn try_dashboard_queries_return_err_when_table_missing() {
+        let store = Store::open_memory().unwrap();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE send_logs", [])
+            .unwrap();
+        assert!(store.try_count_sends_today().is_err());
+        assert!(store.try_count_status_today("failed").is_err());
+        assert!(store.try_last_send_time().is_err());
+        assert!(store.count_sends_today_by_destination().is_err());
+    }
 }
