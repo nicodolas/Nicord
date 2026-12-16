@@ -31,13 +31,21 @@ Date: 2026-12-16
 ### 1.4 Pre-existing Clippy Warnings Fixed (`src/updater.rs`)
 - Fixed 3 `clippy::nonminimal_bool` errors in `src/updater.rs` tests (`!(a > b)` → `a <= b`) so `cargo clippy --all-targets -- -D warnings` passes cleanly.
 
+### 1.5 Modularization of `src/app.rs` into `src/app/`
+- **Issue**: `src/app.rs` (~9.3k lines) combined all 5 screens, onboarding, helpers, engine wiring, and tests in one file, slowing incremental compilation and making reviews harder.
+- **Fix**: Split `src/app.rs` into focused submodules under `src/app/`: `mod.rs`, `helpers.rs`, `onboarding.rs`, `dashboard.rs`, `builder.rs`, `destinations.rs`, `logs.rs`, and `settings.rs`.
+
+### 1.6 Documentation & Security Policy Synchronization
+- Updated `README.md` (removed outdated bilingual/tray claims, added build/test/architecture sections).
+- Replaced the placeholder `SECURITY.md` with Nicord's actual security model and private vulnerability reporting instructions.
+- Synchronized `docs/ARCHITECTURE.md` with `.github/workflows/release.yml` (main-only tag-driven releases), `src/i18n.rs` (Vietnamese-only), and the new `src/app/` layout.
+
 ---
 
 ## 2. Remaining Gaps & Recommendations (Not Changed in This PR)
 
-1. **Monolithic UI & Scheduler Files (`src/app.rs` ~9.2k lines, `src/scheduler.rs` ~5.4k lines)**
-   - **Impact**: Slow incremental compile times and high cognitive load when modifying UI screens or engine state.
-   - **Recommendation**: Split `src/app.rs` into screen modules (`src/ui/dashboard.rs`, `src/ui/builder.rs`, `src/ui/destinations.rs`, `src/ui/logs.rs`, `src/ui/settings.rs`) and `src/scheduler.rs` tests/helpers into submodules.
+1. **Large Scheduler File (`src/scheduler.rs` ~5.4k lines)**
+   - **Recommendation**: Split `src/scheduler.rs` unit tests and helper functions into submodules (following the `src/app/` pattern).
 
 2. **Secret Store Thread Spawn per Keyring Read (`src/secret_store.rs`)**
    - `on_keyring_thread` spawns a fresh OS thread for every `load_secret("kr:...")` call. While acceptable at low send rates, caching decrypted credentials in memory (with `Zeroizing` + invalidation on `store_secret`/`delete_secret`) or using a persistent worker thread would eliminate thread-spawn overhead.
