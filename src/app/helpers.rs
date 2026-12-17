@@ -342,8 +342,7 @@ pub(super) fn ctx_request_repaint(ui: &mut egui::Ui) {
 /// shared one is built once and reused. Safe because no call site
 /// ever blocks nested inside another `block_on` on this runtime:
 /// each handler blocks at most once, on the UI thread or on a
-/// spawned thread that does one call. See the perf notes in
-/// `docs/TECHNICAL.md` for the measured difference.
+/// spawned thread that does one call.
 pub(super) fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
         std::sync::OnceLock::new();

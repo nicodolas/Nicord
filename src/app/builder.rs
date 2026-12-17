@@ -160,7 +160,10 @@ impl NicordApp {
             let mut visible: Vec<usize> = Vec::new();
             let total: usize;
             {
-                let list = self.scenarios.lock().unwrap();
+                let Ok(list) = self.scenarios.lock() else {
+                    theme::muted(ui, "Không đọc được danh sách kịch bản.");
+                    return;
+                };
                 total = list.len();
                 if list.is_empty() {
                     theme::muted(ui, "Chưa có kịch bản nào — tạo kịch bản đầu tiên ở trên.");

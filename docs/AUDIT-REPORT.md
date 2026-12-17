@@ -38,7 +38,10 @@ Date: 2026-12-16
 ### 1.6 Documentation & Security Policy Synchronization
 - Updated `README.md` (removed outdated bilingual/tray claims, added build/test/architecture sections).
 - Replaced the placeholder `SECURITY.md` with Nicord's actual security model and private vulnerability reporting instructions.
-- Synchronized `docs/ARCHITECTURE.md` with `.github/workflows/release.yml` (main-only tag-driven releases), `src/i18n.rs` (Vietnamese-only), and the new `src/app/` layout.
+- Synchronized `docs/ARCHITECTURE.md` and `docs/CONFIG-RULES.md`, and removed outdated `docs/TECHNICAL.md` and completed plan `2026-12-16-perf-and-gaps.md`.
+
+### 1.7 Bug Fix: Unchecked Mutex `.unwrap()` in Builder (`src/app/builder.rs`)
+- Replaced `self.scenarios.lock().unwrap()` in `show_builder_list` with graceful `let Ok(list) = ... else { ... }` handling so a poisoned mutex cannot panic the UI thread.
 
 ---
 
