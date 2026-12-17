@@ -1061,7 +1061,7 @@ pub fn segmented_tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, items: &[(T, &str)
         .corner_radius(8)
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (value, label) in items {
                     let is_active = *active == *value;

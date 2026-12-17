@@ -634,7 +634,7 @@ impl NicordApp {
                     if health == WebhookHealth::NotFound {
                         ui.label(
                             RichText::new(
-                                "Webhook đã bị xóa hoặc URL đã đổi. Tạo webhook mới trong Discord (Cài đặt kênh → Tích hợp → Webhook), dán URL mới bên dưới và lưu lại.",
+                                "Webhook đã bị xóa hoặc URL đã đổi. Tạo webhook mới trong Discord (Cài đặt kênh -> Tích hợp -> Webhook), dán URL mới bên dưới và lưu lại.",
                             )
                             .color(theme::palette().danger),
                         );

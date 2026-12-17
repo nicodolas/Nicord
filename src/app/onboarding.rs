@@ -36,7 +36,7 @@ impl NicordApp {
                         if self.onboarding_mode == SendMode::Webhook {
                             theme::muted(
                                 ui,
-                                "Cách chính thức của Discord — không dùng tài khoản cá nhân, không lo bị khóa.",
+                                "Cách chính thức của Discord — chỉ gửi tin nhắn (không gửi được lệnh), không lo bị khóa vì self-bot.",
                             );
                         } else {
                             theme::muted(

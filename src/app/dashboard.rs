@@ -324,7 +324,7 @@ impl NicordApp {
                     } else {
                         dest.failure_state.label()
                     };
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(theme::semibold(&dest.display_name(), 14.0));
                         theme::status_chip(ui, state_text, state_kind);
                         theme::muted(ui, &format!("{sent} hôm nay"));
@@ -492,7 +492,7 @@ impl NicordApp {
                 };
                 if ui
                     .button(test_label)
-                    .on_hover_text("Gửi 1 tin nhắn thật ngay để kiểm tra")
+                    .on_hover_text("Gửi tin nhắn THẬT tới các đích đến đã gắn để kiểm tra.")
                     .clicked()
                 {
                     self.test_send();
