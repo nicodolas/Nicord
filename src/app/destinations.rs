@@ -346,8 +346,11 @@ impl NicordApp {
                 if !check_msg.is_empty() {
                     ui.label(check_msg);
                 }
+                theme::help_tip(
+                    ui,
+                    "Tạo trong Discord: Cài đặt kênh -> Tích hợp -> Webhook. URL là mật khẩu — không chia sẻ.",
+                );
             });
-            theme::muted(ui, "Tạo webhook trong Discord: Cài đặt kênh -> Tích hợp -> Webhook. URL là mật khẩu — đừng chia sẻ.");
             ui.add_space(8.0);
             theme::group_label(ui, "HIỂN THỊ");
             ui.add_space(4.0);
@@ -414,8 +417,11 @@ impl NicordApp {
                     ui.add(egui::TextEdit::singleline(&mut start).desired_width(70.0));
                     ui.label("đến (HH:MM):");
                     ui.add(egui::TextEdit::singleline(&mut end).desired_width(70.0));
+                    theme::help_tip(
+                        ui,
+                        "Hỗ trợ qua đêm (vd: 22:00 -> 06:00) theo giờ địa phương.",
+                    );
                 });
-                theme::muted(ui, "Hỗ trợ qua đêm (vd: 22:00 -> 06:00). Giờ địa phương.");
                 draft.quiet_start = Some(start);
                 draft.quiet_end = Some(end);
             } else {
@@ -471,25 +477,23 @@ impl NicordApp {
                 if !draft.last_error.is_empty() {
                     theme::muted(ui, &format!("Lỗi: {}", draft.last_error));
                 }
-                if ui.button("Tiếp tục (thử lại)").clicked() {
-                    // B1-D11: resume through the engine helper
-                    // (retry once on a DB lock, record the failure)
-                    // and only clear the in-memory pause when the DB
-                    // actually persisted it — otherwise the draft
-                    // would show "resumed" while the DB still has
-                    // it paused.
-                    if self.engine.persist_destination_failure(
+                if ui
+                    .button("Tiếp tục (thử lại)")
+                    .on_hover_text(
+                        "Nếu webhook đã bị xóa trong Discord, hãy dán URL mới và kiểm tra lại.",
+                    )
+                    .clicked()
+                    && self.engine.persist_destination_failure(
                         &draft.id,
                         crate::destination::FailureState::Ok,
                         "",
-                    ) {
-                        draft.failure_state = crate::destination::FailureState::Ok;
-                        draft.last_error.clear();
-                        draft.paused_at = None;
-                        self.set_status("Đã tiếp tục đích đến.");
-                    }
+                    )
+                {
+                    draft.failure_state = crate::destination::FailureState::Ok;
+                    draft.last_error.clear();
+                    draft.paused_at = None;
+                    self.set_status("Đã tiếp tục đích đến.");
                 }
-                theme::muted(ui, "Nếu webhook đã bị xóa trong Discord, hãy dán URL mới và kiểm tra lại thay vì chỉ tiếp tục.");
             }
             ui.separator();
             ui.horizontal(|ui| {

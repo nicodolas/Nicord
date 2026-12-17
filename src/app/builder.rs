@@ -632,7 +632,7 @@ impl NicordApp {
         // moved up/down — previously steps were add-only, so one
         // wrong step meant rebuilding the scenario.
         theme::card(ui, |ui| {
-            theme::section_header(ui, "Các bước chạy", "Chạy theo thứ tự từ trên xuống.");
+            theme::card_title_with_tip(ui, "Các bước chạy", "Chạy theo thứ tự từ trên xuống.");
             // The only trigger step is protected (see
             // `Scenario::remove_node`): a scenario needs exactly
             // one trigger, and the schedule is edited in the
@@ -1102,20 +1102,15 @@ impl NicordApp {
         // 258 px before the tabs, 284.5 px after them). Wrapped,
         // the third tab drops to a second line at narrow windows
         // and everything stays inside.
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
+        theme::segmented_tabs(
+            ui,
+            &[
                 (BuilderTab::Messages, "Tin nhắn"),
                 (BuilderTab::Schedule, "Bước & Lịch"),
                 (BuilderTab::Advanced, "Nâng cao"),
-            ] {
-                if ui
-                    .selectable_label(self.builder_tab == tab, label)
-                    .clicked()
-                {
-                    self.builder_tab = tab;
-                }
-            }
-        });
+            ],
+            &mut self.builder_tab,
+        );
         ui.add_space(6.0);
         match self.builder_tab {
             BuilderTab::Messages => {

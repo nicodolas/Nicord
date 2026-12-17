@@ -658,16 +658,6 @@ pub fn badge(ui: &mut egui::Ui, text: &str, kind: BadgeKind) {
         });
 }
 
-/// Section header with a title and a one-line muted description.
-/// Standard opener for grouped content inside a screen.
-pub fn section_header(ui: &mut egui::Ui, title: &str, description: &str) {
-    section_title(ui, title);
-    if !description.is_empty() {
-        muted(ui, description);
-    }
-    ui.add_space(6.0);
-}
-
 /// Empty state: a centered title + hint for lists with no rows.
 /// Callers add their own action button underneath when one exists.
 ///
@@ -1031,6 +1021,95 @@ pub fn empty_state_with_action(ui: &mut egui::Ui, title: &str, hint: &str, actio
         }
         ui.add_space(16.0);
     });
+}
+
+/// Compact `(?)` help indicator that reveals `tip` on hover instead
+/// of cluttering the layout with inline explanatory paragraphs.
+pub fn help_tip(ui: &mut egui::Ui, tip: &str) {
+    if tip.is_empty() {
+        return;
+    }
+    let p = palette();
+    let resp = ui.add(
+        egui::Label::new(RichText::new("(?)").small().color(p.text_muted))
+            .sense(egui::Sense::hover()),
+    );
+    resp.on_hover_text(tip);
+}
+
+/// Clean card title with consistent bottom spacing (no redundant
+/// subtitle paragraph).
+pub fn card_title(ui: &mut egui::Ui, title: &str) {
+    section_title(ui, title);
+    ui.add_space(4.0);
+}
+
+/// Card title paired with a compact `(?)` hover tooltip.
+pub fn card_title_with_tip(ui: &mut egui::Ui, title: &str, tip: &str) {
+    ui.horizontal(|ui| {
+        section_title(ui, title);
+        help_tip(ui, tip);
+    });
+    ui.add_space(4.0);
+}
+
+/// Radix-style segmented tab bar inside a sunken `surface_2` track.
+pub fn segmented_tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, items: &[(T, &str)], active: &mut T) {
+    let p = palette();
+    egui::Frame::new()
+        .fill(p.surface_2)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (value, label) in items {
+                    let is_active = *active == *value;
+                    let text = if is_active {
+                        semibold(label, 13.0).color(p.text)
+                    } else {
+                        RichText::new(*label).size(13.0).color(p.text_secondary)
+                    };
+                    let fill = if is_active {
+                        p.card
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if is_active {
+                        Stroke::new(1.0_f32, p.card_border)
+                    } else {
+                        Stroke::NONE
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(text)
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(6),
+                        )
+                        .clicked()
+                    {
+                        *active = *value;
+                    }
+                }
+            });
+        });
+}
+
+/// Checkbox row paired with an optional `(?)` hover tooltip.
+pub fn setting_toggle(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    tip: &str,
+) -> egui::Response {
+    let mut resp = None;
+    ui.horizontal(|ui| {
+        let r = ui.checkbox(checked, label);
+        help_tip(ui, tip);
+        resp = Some(r);
+    });
+    resp.expect("horizontal always runs its closure")
 }
 
 #[cfg(test)]

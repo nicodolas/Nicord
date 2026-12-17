@@ -185,11 +185,6 @@ impl NicordApp {
             ui.label(theme::semibold("Nicord", 22.0).color(theme::palette().text));
             ui.label(RichText::new("•").size(22.0).color(theme::ACCENT_LIGHT));
         });
-        ui.label(
-            RichText::new("Gửi tin nhắn Discord tự động")
-                .small()
-                .color(theme::palette().text_muted),
-        );
         ui.add_space(12.0);
         // The navigation block scrolls within the space left after
         // reserving the footer: at a 600 px window the brand + nav
@@ -270,9 +265,11 @@ impl NicordApp {
                     // the sidebar fold at 900x600. One line now; the
                     // status and next run live on the Dashboard, and
                     // the sent-today count lives here only.
-                    ui.label(theme::semibold("Hôm nay", 14.0));
+                    ui.label(theme::semibold("Hôm nay", 13.0));
                     ui.label(
-                        RichText::new(format!("Đã gửi hôm nay: {} / 300", self.sent_today)).small(),
+                        RichText::new(format!("{} / 300 tin đã gửi", self.sent_today))
+                            .small()
+                            .color(theme::palette().text_secondary),
                     );
                 });
             });
@@ -285,7 +282,7 @@ impl NicordApp {
     pub(super) fn show_destination_card(
         &mut self,
         ui: &mut egui::Ui,
-        next_text: &str,
+        _next_text: &str,
         next_runs: &std::collections::HashMap<String, chrono::DateTime<chrono::Local>>,
     ) {
         let is_webhook = self.config.send_mode == SendMode::Webhook;
@@ -293,16 +290,13 @@ impl NicordApp {
         let last_send = self
             .last_send_time_cache
             .clone()
-            .unwrap_or_else(|| "Chưa gửi lần nào".to_string());
+            .unwrap_or_else(|| "Chưa gửi".to_string());
         if self.engine.is_globally_paused() {
-            theme::card(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Discord yêu cầu chờ toàn cục (429) — mọi đích đến đang tạm chờ, sẽ tự tiếp tục.",
-                    )
-                    .color(theme::palette().danger),
-                );
-            });
+            theme::info_banner(
+                ui,
+                "Discord yêu cầu chờ toàn cục (429) — mọi đích đến đang tạm chờ.",
+                theme::BannerKind::Danger,
+            );
             ui.add_space(8.0);
         }
         let dests = if is_webhook {
@@ -311,22 +305,19 @@ impl NicordApp {
             Vec::new()
         };
         theme::card(ui, |ui| {
-            theme::section_title(ui, t(self.lang(), "dash.destination"));
+            theme::card_title(ui, t(self.lang(), "dash.destination"));
             if is_webhook {
                 if dests.is_empty() {
-                    theme::muted(
-                        ui,
-                        "Chưa có đích đến nào — thêm một webhook trong Đích đến.",
-                    );
+                    theme::muted(ui, "Chưa có đích đến nào.");
                 }
                 for dest in &dests {
                     let sent = self.sent_by_dest_cache.get(&dest.id).copied().unwrap_or(0);
-                    let state_color = if !dest.enabled {
-                        theme::palette().text_secondary
+                    let state_kind = if !dest.enabled {
+                        theme::BadgeKind::Muted
                     } else if dest.failure_state.is_paused() {
-                        theme::palette().danger
+                        theme::BadgeKind::Danger
                     } else {
-                        theme::palette().success
+                        theme::BadgeKind::Success
                     };
                     let state_text = if !dest.enabled {
                         "Đã tắt"
@@ -334,39 +325,42 @@ impl NicordApp {
                         dest.failure_state.label()
                     };
                     ui.horizontal(|ui| {
-                        ui.label(theme::semibold(&dest.display_name(), 15.0));
-                        ui.label(RichText::new(state_text).color(state_color));
-                        theme::muted(ui, &format!("đã gửi hôm nay: {sent}"));
+                        ui.label(theme::semibold(&dest.display_name(), 14.0));
+                        theme::status_chip(ui, state_text, state_kind);
+                        theme::muted(ui, &format!("{sent} hôm nay"));
+                        let next_for_dest = self.scenarios.lock().map(|l| {
+                            l.iter()
+                                .filter(|s| {
+                                    s.enabled && s.destination_ids.iter().any(|id| id == &dest.id)
+                                })
+                                .filter_map(|s| {
+                                    next_runs.get(&s.id).map(|t| (*t, s.timezone.clone()))
+                                })
+                                .min_by_key(|(t, _)| *t)
+                        });
+                        if let Ok(Some((t, tz))) = next_for_dest {
+                            theme::muted(
+                                ui,
+                                &format!("• tới {} ({})", t.format("%d/%m %H:%M"), tz),
+                            );
+                        }
                     });
-                    // Next run for this destination (Q7), with the
-                    // scenario's timezone shown.
-                    let next_for_dest = self.scenarios.lock().map(|l| {
-                        l.iter()
-                            .filter(|s| {
-                                s.enabled && s.destination_ids.iter().any(|id| id == &dest.id)
-                            })
-                            .filter_map(|s| next_runs.get(&s.id).map(|t| (*t, s.timezone.clone())))
-                            .min_by_key(|(t, _)| *t)
-                    });
-                    if let Ok(Some((t, tz))) = next_for_dest {
-                        theme::muted(
-                            ui,
-                            &format!("Lịch tới: {} ({})", t.format("%d/%m %H:%M"), tz),
-                        );
-                    }
                     if dest.failure_state.is_paused() && !dest.last_error.is_empty() {
-                        theme::muted(ui, &format!("Lỗi: {}", dest.last_error));
+                        ui.label(
+                            RichText::new(&dest.last_error)
+                                .small()
+                                .color(theme::palette().danger),
+                        );
                     }
                 }
             } else {
-                ui.label(format!(
-                    "Tài khoản: {}",
-                    mask_token(&self.config.token_last4)
-                ));
+                theme::kv_row(ui, "Tài khoản", &mask_token(&self.config.token_last4));
             }
-            theme::muted(ui, &format!("Gửi gần nhất: {last_send}"));
-            theme::muted(ui, &format!("Thất bại hôm nay: {failed_today}"));
-            theme::muted(ui, &format!("Lịch tới: {next_text}"));
+            ui.add_space(4.0);
+            theme::divider(ui);
+            ui.add_space(4.0);
+            theme::kv_row(ui, "Gửi gần nhất", &last_send);
+            theme::kv_row(ui, "Thất bại hôm nay", &failed_today.to_string());
         });
     }
 
@@ -455,11 +449,16 @@ impl NicordApp {
         // status, start/stop, and how sends go out. (Redesign: the
         // old "Hành động" card sat fourth, below the fold.)
         theme::card(ui, |ui| {
-            theme::section_header(
-                ui,
-                "Điều khiển gửi tin",
-                "Trạng thái hệ thống gửi tin và cách tin nhắn được gửi đi.",
-            );
+            #[cfg(target_os = "windows")]
+            let tray_note = if self.config.tray_enabled {
+                "Đóng cửa sổ sẽ ẩn xuống khay hệ thống và tiếp tục chạy nền."
+            } else {
+                "Bật “Khay hệ thống” trong Cài đặt để chạy nền khi đóng cửa sổ."
+            };
+            #[cfg(not(target_os = "windows"))]
+            let tray_note = "Giữ cửa sổ mở để app tiếp tục chạy lịch.";
+
+            theme::card_title_with_tip(ui, "Điều khiển", tray_note);
             ui.horizontal(|ui| {
                 let kind = if self.engine_pause_label().is_some() {
                     theme::BadgeKind::Warning
@@ -468,7 +467,6 @@ impl NicordApp {
                 } else {
                     theme::BadgeKind::Muted
                 };
-                // Phase-2: status_chip có nền tint màu rõ hơn badge viền
                 theme::status_chip(ui, &engine_status, kind);
                 ui.label(
                     RichText::new(&mode_text)
@@ -476,16 +474,7 @@ impl NicordApp {
                         .color(theme::palette().text_secondary),
                 );
             });
-            ui.add_space(6.0);
-            // Wrapped, NOT plain horizontal: a vertical-only
-            // ScrollArea follows its content's width (egui
-            // auto_shrink), so one row wider than the viewport
-            // widens the whole Dashboard — the metric columns
-            // below then divide the widened width and the 4th
-            // card slides off-screen (verified by debug probe:
-            // content min_rect reached x=1233 on a 1100 px
-            // window). The test-send label carries up to 24
-            // chars of scenario name, so this row must wrap.
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if theme::primary_button(ui, "Chạy").clicked() {
                     self.start_engine();
@@ -497,18 +486,22 @@ impl NicordApp {
                 let test_label = match self.test_send_target() {
                     Some(s) => {
                         let name: String = s.name.chars().take(24).collect();
-                        format!("Gửi thử '{name}' (gửi tin nhắn THẬT)")
+                        format!("Gửi thử '{name}'")
                     }
-                    None => "Gửi thử (gửi tin nhắn THẬT)".to_string(),
+                    None => "Gửi thử".to_string(),
                 };
-                if ui.button(test_label).clicked() {
+                if ui
+                    .button(test_label)
+                    .on_hover_text("Gửi 1 tin nhắn thật ngay để kiểm tra")
+                    .clicked()
+                {
                     self.test_send();
                 }
-                if ui.button("Thu nhỏ (vẫn chạy nền)").clicked() {
+                if ui.button("Thu nhỏ").clicked() {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                if ui.button("Export thống kê (.json)").clicked() {
+                if theme::ghost_button(ui, "Xuất thống kê").clicked() {
                     let stats = serde_json::json!({
                         "sent_today": self.sent_today,
                         "failed_this_session": failed,
@@ -540,16 +533,6 @@ impl NicordApp {
                     }
                 }
             });
-            ui.add_space(6.0);
-            #[cfg(target_os = "windows")]
-            let tray_note = if self.config.tray_enabled {
-                "Đóng cửa sổ sẽ ẩn Nicord xuống khay — vẫn chạy nền."
-            } else {
-                "Lưu ý: bật “Khay hệ thống” trong Cài đặt để ẩn Nicord xuống khay khi đóng."
-            };
-            #[cfg(not(target_os = "windows"))]
-            let tray_note = "Không có khay hệ thống — để cửa sổ mở, đóng cửa sổ sẽ dừng việc chạy.";
-            theme::muted(ui, tray_note);
             theme::divider(ui);
             ui.add_space(6.0);
             theme::kv_row(ui, "Lần chạy tới", &next_text);
@@ -705,32 +688,32 @@ impl NicordApp {
         // and persisted failure count for the active destination.
         self.show_destination_card(ui, &next_text, &next_runs);
         ui.add_space(12.0);
-        ui.add_space(12.0);
         // Upcoming-sends timeline (Group 1): the next 20 runs
         // across enabled scenarios, with blocked-run warnings.
         self.refresh_timeline();
         let timeline = self.timeline_cache.clone();
         let mut jump_to: Option<String> = None;
         theme::card(ui, |ui| {
-            theme::section_title(ui, t(self.lang(), "dash.timeline"));
+            theme::card_title_with_tip(
+                ui,
+                t(self.lang(), "dash.timeline"),
+                "Dự đoán từ lịch hiện tại (không tính cooldown 429 và giờ ngủ đêm).",
+            );
             if timeline.is_empty() {
-                theme::muted(
-                    ui,
-                    "Không có lịch gửi nào trong 7 ngày tới — bật một kịch bản để xem tại đây.",
-                );
+                theme::muted(ui, "Không có lịch gửi nào trong 7 ngày tới.");
             } else {
                 for run in &timeline {
                     ui.horizontal(|ui| {
                         ui.label(run.at.format("%d/%m %H:%M").to_string());
                         ui.label(&run.scenario_name);
                         if !run.destination_name.is_empty() {
-                            theme::muted(ui, &format!("tới {}", run.destination_name));
+                            theme::muted(ui, &format!("• {}", run.destination_name));
                         }
                         if let Some(reason) = &run.blocked {
-                            ui.label(
-                                RichText::new(format!("sẽ bỏ qua: {reason}"))
-                                    .color(theme::palette().warning)
-                                    .small(),
+                            theme::status_chip(
+                                ui,
+                                &format!("Bỏ qua: {reason}"),
+                                theme::BadgeKind::Warning,
                             );
                         }
                         if ui
@@ -741,14 +724,6 @@ impl NicordApp {
                         }
                     });
                 }
-                ui.label(
-                    RichText::new("Dự đoán từ lịch và cài đặt hiện tại.")
-                        .small()
-                        .color(theme::palette().text_muted),
-                )
-                .on_hover_text(
-                    "Giới hạn ngày chỉ tính cho hôm nay, cooldown 429 và giờ ngủ đêm không được tính.",
-                );
             }
         });
         if let Some(id) = jump_to {
@@ -766,11 +741,7 @@ impl NicordApp {
         self.refresh_activity();
         let activity = self.activity_cache.clone();
         theme::card(ui, |ui| {
-            theme::section_header(
-                ui,
-                "Hoạt động gần đây",
-                "5 lần gửi mới nhất. Xem đầy đủ trong Lịch sử.",
-            );
+            theme::card_title(ui, "Hoạt động gần đây");
             if activity.is_empty() {
                 theme::empty_state_with_action(
                     ui,
