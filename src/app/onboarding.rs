@@ -21,75 +21,29 @@ impl NicordApp {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     theme::card_frame().show(ui, |ui| {
-                        ui.set_max_width(620.0);
-                        ui.heading("Chào mừng bạn đến với Nicord");
-                        theme::muted(ui, "Gửi tin nhắn Discord tự động, theo lịch của bạn");
-                        ui.add_space(6.0);
-                        // Step indicator: both steps live on this one screen
-                        // (pick a mode, then connect below) — the indicator
-                        // describes the flow, not a wizard page.
-                        ui.horizontal(|ui| {
-                            ui.label(theme::semibold("1 · Chọn cách gửi", 13.0));
-                            ui.label(RichText::new("->").color(theme::palette().text_muted));
-                            ui.label(
-                                RichText::new("2 · Kết nối")
-                                    .size(13.0)
-                                    .color(theme::palette().text_muted),
-                            );
-                        });
+                        ui.set_max_width(600.0);
+                        ui.heading("Chào mừng đến với Nicord");
                         ui.add_space(10.0);
-                        theme::section_title(ui, "Chọn cách gửi");
-                        // Mode toggle as selectable labels, NOT radio_value:
-                        // the labels are a larger click target with a
-                        // clear selected state, and the GUI session
-                        // verified the toggle works on the first click
-                        // at the painted position. (An earlier
-                        // radio_value version was replaced during QA:
-                        // its small targets were repeatedly missed in
-                        // GUI testing. No egui bug is claimed — the
-                        // misses traced to imprecise click coordinates
-                        // in the test harness, and the checkbox in this
-                        // same card was verified working.)
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    self.onboarding_mode == SendMode::Webhook,
-                                    "Webhook",
-                                )
-                                .clicked()
-                            {
-                                self.onboarding_mode = SendMode::Webhook;
-                            }
-                            theme::badge(ui, "Khuyến nghị", theme::BadgeKind::Success);
-                            ui.add_space(16.0);
-                            if ui
-                                .selectable_label(
-                                    self.onboarding_mode == SendMode::UserToken,
-                                    "Tài khoản Discord",
-                                )
-                                .clicked()
-                            {
-                                self.onboarding_mode = SendMode::UserToken;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        // Mode comparison: the trade-off in plain language,
-                        // so the choice is informed. Labels only.
-                        ui.columns(2, |cols| {
-                            cols[0].vertical(|ui| {
-                                theme::muted(ui, "• Cách chính thức của Discord");
-                                theme::muted(ui, "• Không lo bị khóa vì self-bot");
-                                theme::muted(ui, "• Chỉ gửi tin nhắn, không gửi lệnh");
-                            });
-                            cols[1].vertical(|ui| {
-                                theme::muted(ui, "• Gửi như chính bạn, kèm lệnh Discord");
-                                theme::muted(ui, "• Cần token tài khoản");
-                                theme::muted(
-                                    ui,
-                                    "• Có nguy cơ khóa vĩnh viễn (xem cảnh báo bên dưới)",
-                                );
-                            });
-                        });
+                        theme::segmented_tabs(
+                            ui,
+                            &[
+                                (SendMode::Webhook, "Webhook (Khuyến nghị)"),
+                                (SendMode::UserToken, "Tài khoản Discord"),
+                            ],
+                            &mut self.onboarding_mode,
+                        );
+                        ui.add_space(8.0);
+                        if self.onboarding_mode == SendMode::Webhook {
+                            theme::muted(
+                                ui,
+                                "Cách chính thức của Discord — chỉ gửi tin nhắn (không gửi được lệnh), không lo bị khóa vì self-bot.",
+                            );
+                        } else {
+                            theme::muted(
+                                ui,
+                                "Gửi như chính bạn (kèm lệnh Discord) — cần token tài khoản và có rủi ro bị khóa.",
+                            );
+                        }
                         ui.add_space(10.0);
                         if self.onboarding_mode == SendMode::Webhook {
                             self.show_onboarding_webhook(ui);
@@ -97,12 +51,9 @@ impl NicordApp {
                             self.show_onboarding_token(ui);
                         }
                         ui.add_space(10.0);
-                        if theme::ghost_button(ui, "Để sau -> Tổng quan").clicked() {
+                        if theme::ghost_button(ui, "Bỏ qua -> Tổng quan").clicked() {
                             self.config.tos_accepted = self.tos_checked;
                             self.save_config_or_report();
-                            // F-GUI-1: the health card was computed at startup
-                            // (before this choice); refresh so Dashboard does
-                            // not show stale issues for the other mode.
                             self.refresh_health();
                             self.screen = Screen::Dashboard;
                         }
@@ -115,13 +66,14 @@ impl NicordApp {
     /// the credential: it is validated, checked against Discord, then
     /// stored encrypted. It is never shown in full.
     pub(super) fn show_onboarding_webhook(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            "Webhook là cách chính thức của Discord để gửi tin nhắn tự động \
-             tới 1 kênh. Tạo webhook trong Cài đặt kênh -> Tích hợp -> Webhook, \
-             rồi dán URL vào đây. URL webhook là mật khẩu — đừng chia sẻ. \
-             Webhook chỉ gửi tin nhắn, không gửi được lệnh.",
-        );
-        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Webhook URL");
+            theme::help_tip(
+                ui,
+                "Tạo trong Discord: Cài đặt kênh -> Tích hợp -> Webhook. URL là mật khẩu — không chia sẻ.",
+            );
+        });
+        ui.add_space(4.0);
         if !self.config.webhook_id.is_empty() {
             ui.label(format!(
                 "Webhook đã lưu: {} (ID {})",

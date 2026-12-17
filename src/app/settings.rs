@@ -634,7 +634,7 @@ impl NicordApp {
                     if health == WebhookHealth::NotFound {
                         ui.label(
                             RichText::new(
-                                "Webhook đã bị xóa hoặc URL đã đổi. Tạo webhook mới trong Discord (Cài đặt kênh → Tích hợp → Webhook), dán URL mới bên dưới và lưu lại.",
+                                "Webhook đã bị xóa hoặc URL đã đổi. Tạo webhook mới trong Discord (Cài đặt kênh -> Tích hợp -> Webhook), dán URL mới bên dưới và lưu lại.",
                             )
                             .color(theme::palette().danger),
                         );
@@ -861,8 +861,8 @@ impl NicordApp {
                             .range(0..=3_600_000)
                             .speed(100),
                     );
+                    theme::help_tip(ui, "Tự xóa chỉ xóa tin Nicord vừa gửi, không xóa tin cũ.");
                 });
-                theme::muted(ui, "Tự xóa chỉ xóa tin Nicord vừa gửi, không xóa tin cũ.");
             });
             ui.add_space(12.0);
         }
@@ -924,9 +924,13 @@ impl NicordApp {
             // Label resolved first: the checkbox holds a &mut
             // borrow of the config while it is built.
             let start_minimized_label = t(self.lang(), "settings.start_minimized");
-            if ui
-                .checkbox(&mut self.config.start_minimized, start_minimized_label)
-                .changed()
+            if theme::setting_toggle(
+                ui,
+                &mut self.config.start_minimized,
+                start_minimized_label,
+                "Thu nhỏ cửa sổ ngay khi khởi động app.",
+            )
+            .changed()
             {
                 self.save_config_or_report();
             }
@@ -1020,7 +1024,7 @@ impl NicordApp {
                 if theme::ghost_button(ui, "Thử âm thanh").clicked() {
                     crate::notify::play_preview();
                 }
-                theme::muted(ui, "Âm báo không bao giờ chặn việc gửi tin.");
+                theme::help_tip(ui, "Âm báo không bao giờ chặn việc gửi tin.");
             });
             // Window geometry is remembered automatically; the reset
             // brings a lost/off-screen window back to the default.

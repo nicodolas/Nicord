@@ -55,7 +55,7 @@ Rules for adding a persisted field:
    setup. If it must NOT be exported, document why here.
 4. Add a test that an old file (without the field) still loads and
    that the new field round-trips.
-5. Document it in `TECHNICAL.md` (and here, if it changes the rules).
+5. Document it in `ARCHITECTURE.md` (and here, if it changes the rules).
 
 Fields added after the initial rules, each evaluated under §1:
 
@@ -126,7 +126,7 @@ backup is written first. See `backup.rs` for the exact rules.
   (`crypto::machine_key`) when the keyring is unavailable or a
   write fails. The
   machine key is obfuscation against casual copying, not a
-  keyring — see `TECHNICAL.md` for the honest wording. Do not
+  keyring — see `src/secret_store.rs` for the honest wording. Do not
   claim otherwise. A new secret MUST be stored via
   `secret_store::store_secret` with its own keyring entry name,
   never via `crypto::encrypt_token` directly.
@@ -148,7 +148,7 @@ backup is written first. See `backup.rs` for the exact rules.
 - [ ] Persisted items have serde defaults + safe defaults + tests.
 - [ ] Export/import updated (or the exclusion documented here).
 - [ ] Secrets (if any) follow §4.
-- [ ] Docs updated (`TECHNICAL.md`, and this file if the rules changed).
+- [ ] Docs updated (`ARCHITECTURE.md`, and this file if the rules changed).
 - [ ] Old configs / old export files still load (test or manual check).
 
 ## 6. Review questions (for the reviewer, human or AI)
